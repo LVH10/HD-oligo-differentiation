@@ -1,0 +1,3059 @@
+---
+title: "bulk RNA seq analysis of O4 sorted cells with DESeq2"
+author: "Lies Van Horebeek"
+date: "2026-12-04"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+# 0. Setup
+
+```{r setup, include=FALSE}
+library(ggplot2)
+library(dplyr)
+library(stringr)
+library(tidyr)
+library(data.table)
+library(tibble)
+library(DESeq2)
+library(pheatmap)
+library(RColorBrewer)
+library(biomaRt)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(enrichplot)
+library(ggeffects)
+library(ggpubr)
+library(parallel)
+library(openxlsx)
+library(cowplot)
+library(STRINGdb)
+library(GenomicRanges)
+library(BSgenome.Hsapiens.UCSC.hg38)
+library(Biostrings)
+library(JASPAR2024) # updated from 2022 to 2024, check whether it works
+library(TFBSTools)
+library(MatrixRider)
+library(grid)
+library(purrr)
+library(org.Hs.eg.db)
+library(forcats)
+library(patchwork)
+
+knitr::opts_chunk$set(echo = TRUE)
+
+
+setwd("~/Documents/bulk_RNAseq/")
+
+setDTthreads(0)
+set.seed(1)
+```
+
+```{r}
+# Create a workbook to store supplementary tables
+wb <- createWorkbook()
+```
+
+```{r}
+genotype_colors <- c("H9" = "#008b8b", "45Q" = "#f3a54c", "81Q" = "#CD5C57")
+```
+
+# 1. Create DESeq object
+
+```{r create_deseq_object}
+# ------------------------------------------------------------
+# 1. Identify input files
+# ------------------------------------------------------------
+
+# List STAR gene count files, excluding 30Q samples
+input_files <- list.files(
+  path = "output_star_sortedoligo",
+  pattern = ".ReadsPerGene.out.tab$",
+  full.names = TRUE
+)
+
+# Remove the files from the unreliable 30Q condition
+input_files <- input_files[!grepl("30Q", input_files)]
+
+# Check that input files have been read
+stopifnot(length(input_files) > 0)
+
+
+# ------------------------------------------------------------
+# 2. Import and combine gene counts
+# ------------------------------------------------------------
+
+# Initialize count table
+dt_counts <- data.table(gene = character())
+
+for (file in input_files) {
+
+  # Extract genotype and biological replicate from filename
+  sample_info <- str_split(file, pattern = "-|_")[[1]]
+  sample_id <- paste(sample_info[c(7, 9)], collapse = "_")
+
+  # Read STAR gene counts:
+  # - Skip the first 4 summary rows
+  # - V1: Ensembl gene ID
+  # - V4: Reverse-stranded counts
+  sample_counts <- fread(file, skip = 4)[, .(V1, V4)]
+  setnames(sample_counts, c("gene", sample_id))
+
+  # Merge counts across samples by gene ID
+  dt_counts <- merge(dt_counts, sample_counts, by = "gene", all = TRUE)
+}
+
+# Convert to count matrix with gene IDs as row names
+cts <- as.matrix(dt_counts[, -1, with = FALSE])
+rownames(cts) <- dt_counts$gene
+
+# Check for missing counts or duplicate sample names
+stopifnot(!anyNA(cts))
+stopifnot(!anyDuplicated(colnames(cts)))
+
+
+# ------------------------------------------------------------
+# 3. Create sample metadata
+# ------------------------------------------------------------
+
+# Extract genotype and biological replicate from sample IDs
+col_data <- data.frame(sample = colnames(cts)) |>
+  separate(
+    col = sample,
+    into = c("genotype", "biol_repeat"),
+    sep = "_",
+    remove = FALSE
+  )
+
+# Set reference genotype (H9) and sample row names
+col_data$genotype <- factor(
+  col_data$genotype,
+  levels = c("H9", "45Q", "81Q")
+)
+rownames(col_data) <- col_data$sample
+
+
+# ------------------------------------------------------------
+# 4. Create DESeq2 dataset
+# ------------------------------------------------------------
+
+# Model gene expression as a function of genotype
+# H9 is the reference level
+dds_h9 <- DESeqDataSetFromMatrix(
+  countData = cts,
+  colData = col_data,
+  design = ~ genotype
+)
+
+
+# ------------------------------------------------------------
+# 5. Pre-filter lowly expressed genes
+# ------------------------------------------------------------
+
+# Retain genes with at least 10 counts in at least 3 samples
+smallest_group_size <- 3
+
+keep <- rowSums(counts(dds_h9) >= 10) >= smallest_group_size
+dds_h9 <- dds_h9[keep, ]
+
+
+# ------------------------------------------------------------
+# 6. Run differential expression analysis
+# ------------------------------------------------------------
+
+# Estimate size factors, dispersions, and fit the DESeq2 model
+dds_h9 <- DESeq(dds_h9)
+
+
+# ------------------------------------------------------------
+# 7. Save results
+# ------------------------------------------------------------
+
+saveRDS(dds_h9, "output_R_O4sorted/dds_H9_O4sorted.rds")
+```
+
+# 2. Global transcriptional changes and sample similarity
+## 2A. Sample-to-sample distance heatmap
+
+```{r sample_similarity}
+# ------------------------------------------------------------
+# 1. Variance-stabilizing transformation (VST)
+# ------------------------------------------------------------
+
+# Transform normalized counts to stabilize variance across expression levels
+# Blind to experimental design for unsupervised sample-level quality control
+vsd <- vst(dds_h9, blind = TRUE)
+
+# Inspect transformed expression values
+head(assay(vsd), 3)
+
+
+# ------------------------------------------------------------
+# 2. Heatmap of the most abundantly expressed genes
+# ------------------------------------------------------------
+
+# Select the 250 genes with the highest mean normalized counts
+n_genes <- 250
+
+top_genes <- head(
+  order(rowMeans(counts(dds_h9, normalized = TRUE)),
+        decreasing = TRUE),
+  n_genes
+)
+
+# Extract sample metadata for heatmap annotation
+sample_annotation <- as.data.frame(
+  colData(dds_h9)[, c("genotype", "biol_repeat")]
+)
+
+# Visualize transformed expression values and hierarchical clustering
+pheatmap(
+  assay(vsd)[top_genes, ],
+  cluster_rows = TRUE,
+  cluster_cols = TRUE,
+  show_rownames = FALSE,
+  annotation_col = sample_annotation,
+  annotation_colors = list(genotype = genotype_colors)
+)
+
+
+# ------------------------------------------------------------
+# 3. Sample-to-sample distance heatmap
+# ------------------------------------------------------------
+
+# Calculate Euclidean distances between samples using VST expression values
+sample_dists <- dist(t(assay(vsd)))
+sample_dist_matrix <- as.matrix(sample_dists)
+
+# Assign informative sample labels
+sample_labels <- paste(vsd$genotype, vsd$biol_repeat, sep = "-")
+rownames(sample_dist_matrix) <- sample_labels
+colnames(sample_dist_matrix) <- NULL
+
+# Define color palette: dark blue indicates smaller distances
+distance_colors <- colorRampPalette(
+  rev(brewer.pal(9, "Blues"))
+)(255)
+
+# Visualize sample distances and hierarchical clustering
+pheatmap(
+  sample_dist_matrix,
+  clustering_distance_rows = sample_dists,
+  clustering_distance_cols = sample_dists,
+  col = distance_colors
+)
+
+```
+
+## 2B. Principal component analysis
+
+```{r}
+# ------------------------------------------------------------
+# 1. Choose number of genes to be used
+# ------------------------------------------------------------
+
+n_pca_genes <- 18003
+
+# ------------------------------------------------------------
+# 2. Principal component analysis
+# ------------------------------------------------------------
+
+# Extract variance-stabilized gene expression matrix
+mat <- assay(vsd)
+
+# Calculate gene-wise variance and rank genes by decreasing variance
+gene_variance <- matrixStats::rowVars(mat)
+top_genes <- head(
+  order(gene_variance, decreasing = TRUE),
+  n_pca_genes
+)
+
+# Perform PCA on samples using the selected genes
+# Center expression values without scaling to unit variance
+pca <- prcomp(
+  t(mat[top_genes, , drop = FALSE]),
+  center = TRUE,
+  scale. = FALSE
+)
+
+# ------------------------------------------------------------
+# 3. Elbow plot
+# ------------------------------------------------------------
+
+# Calculate individual and cumulative variance explained (%)
+variance_explained <- 100 * pca$sdev^2 / sum(pca$sdev^2)
+
+df_pca <- data.frame(
+  PC = seq_along(variance_explained),
+  VarExplained = variance_explained,
+  CumVar = cumsum(variance_explained)
+)
+
+# Restrict visualization to PCs 1-8
+df_pca <- df_pca[df_pca$PC <= 8, ]
+
+# Generate elbow plot with cumulative variance explained
+p_pca_elbow <- ggplot(df_pca, aes(x = PC)) +
+  geom_point(aes(y = VarExplained)) +
+  geom_line(aes(y = VarExplained)) +
+  geom_line(aes(y = CumVar), linetype = "dashed") +
+  annotate(
+    "text",
+    x = max(df_pca$PC),
+    y = tail(df_pca$CumVar, 1),
+    label = "Cumulative",
+    vjust = 1.2,
+    hjust = 1,
+    size = 3
+  ) +
+  labs(
+    x = "Principal component",
+    y = "Variance explained (%)"
+  ) +
+  scale_x_continuous(breaks = df_pca$PC, expand = c(0.1, 0.1)) +
+  scale_y_continuous(
+    limits = c(0, 101),
+    expand = c(0, 0)
+  ) +
+  theme_minimal()
+
+# Display elbow plot
+p_pca_elbow
+
+# ------------------------------------------------------------
+# 4. Visualize principal components
+# ------------------------------------------------------------
+
+# Extract PC scores and add sample metadata
+df_scores <- as.data.frame(pca$x)
+df_scores$genotype <- vsd$genotype
+df_scores$biol_repeat <- vsd$biol_repeat
+
+# Define a helper function to plot any pair of PCs
+create_pca_plot <- function(pc_x, pc_y) {
+
+  ggplot(
+    df_scores,
+    aes(
+      x = .data[[paste0("PC", pc_x)]],
+      y = .data[[paste0("PC", pc_y)]],
+      color = genotype
+    )
+  ) +
+    geom_point(size = 3) +
+    labs(
+      x = sprintf("PC%d (%.1f%%)", pc_x, variance_explained[pc_x]),
+      y = sprintf("PC%d (%.1f%%)", pc_y, variance_explained[pc_y])
+    ) +
+    scale_color_manual(values = genotype_colors) +
+    coord_fixed(ratio = 1) +
+    theme_minimal() +
+    theme(
+      legend.position = "top",
+      legend.title = element_blank()
+    )
+}
+
+# Generate PCA plots for PCs 1-8
+p_pca_12 <- create_pca_plot(1, 2)
+p_pca_34 <- create_pca_plot(3, 4)
+p_pca_56 <- create_pca_plot(5, 6)
+p_pca_78 <- create_pca_plot(7, 8)
+```
+
+```{r}
+# ------------------------------------------------------------
+# Supplementary figure: PCA plots
+# ------------------------------------------------------------
+
+# Extract a shared genotype legend
+pca_legend <- cowplot::get_legend(p_pca_12)
+
+# Combine individual PCA plots, suppressing redundant legends
+p_pca_grid <- cowplot::plot_grid(
+  p_pca_12 + theme(legend.position = "none"),
+  p_pca_34 + theme(legend.position = "none"),
+  p_pca_56 + theme(legend.position = "none"),
+  p_pca_78 + theme(legend.position = "none"),
+  nrow = 2,
+  align = "hv"
+)
+
+# Assemble elbow plot, PCA grid and shared legend
+p_pca_combined <- cowplot::plot_grid(
+  p_pca_elbow,
+  p_pca_grid,
+  pca_legend,
+  ncol = 1,
+  rel_heights = c(1, 1.5, 0.1),
+  labels = c("a", "b", "")
+)
+
+# Display combined figure
+p_pca_combined
+
+# Save figure
+ggsave(
+  filename = "output_R_O4sorted/figures/FigPCAs.png",
+  plot = p_pca_combined,
+  units = "cm",
+  height = 20,
+  width = 12,
+  dpi = 300
+)
+```
+
+# 3. DE results
+
+## 3A. Extract DE with and without shrinkage
+```{r}
+# ------------------------------------------------------------
+# 1. Extract differential expression results without shrinkage
+# ------------------------------------------------------------
+
+# Extract pairwise genotype comparisons
+res_45qvsh9 <- results(
+  dds_h9, contrast = c("genotype", "45Q", "H9")
+)
+
+res_81qvsh9 <- results(
+  dds_h9, contrast = c("genotype", "81Q", "H9")
+)
+
+res_81qvs45q <- results(
+  dds_h9, contrast = c("genotype", "81Q", "45Q")
+)
+
+# Visualize unshrunken log2 fold changes using MA plots
+plotMA(
+  res_45qvsh9, ylim = c(-15, 15), alpha = 0.05,
+  main = "45Q vs H9"
+)
+
+plotMA(
+  res_81qvsh9, ylim = c(-15, 15), alpha = 0.05,
+  main = "81Q vs H9"
+)
+
+plotMA(
+  res_81qvs45q, ylim = c(-15, 15), alpha = 0.05,
+  main = "81Q vs 45Q"
+)
+
+
+# ------------------------------------------------------------
+# 2. Apply apeglm log2 fold change shrinkage
+# ------------------------------------------------------------
+
+# Shrink log2 fold changes for comparisons with H9
+# Shrinkage improves effect size estimation, particularly for
+# genes with low counts or high uncertainty
+reslfc_45qvsh9 <- lfcShrink(
+  dds_h9,
+  coef = "genotype_45Q_vs_H9",
+  type = "apeglm"
+)
+
+reslfc_81qvsh9 <- lfcShrink(
+  dds_h9,
+  coef = "genotype_81Q_vs_H9",
+  type = "apeglm"
+)
+
+# Create a separate DESeq2 object with 45Q as reference
+# apeglm requires the comparison to be a model coefficient
+dds_45q <- dds_h9
+dds_45q$genotype <- relevel(dds_45q$genotype, ref = "45Q")
+
+# Refit model coefficients without re-estimating dispersions
+dds_45q <- nbinomWaldTest(dds_45q)
+
+# Shrink log2 fold changes for 81Q vs 45Q
+reslfc_81qvs45q <- lfcShrink(
+  dds_45q,
+  coef = "genotype_81Q_vs_45Q",
+  type = "apeglm"
+)
+
+# Visualize shrunken log2 fold changes using MA plots
+plotMA(
+  reslfc_45qvsh9, ylim = c(-15, 15), alpha = 0.05,
+  main = "45Q vs H9",
+  ylab = "log2 fold change after apeglm shrinkage"
+)
+
+plotMA(
+  reslfc_81qvsh9, ylim = c(-15, 15), alpha = 0.05,
+  main = "81Q vs H9",
+  ylab = "log2 fold change after apeglm shrinkage"
+)
+
+plotMA(
+  reslfc_81qvs45q, ylim = c(-15, 15), alpha = 0.05,
+  main = "81Q vs 45Q",
+  ylab = "log2 fold change after apeglm shrinkage"
+)
+
+
+# ------------------------------------------------------------
+# 3. Combine differential expression results
+# ------------------------------------------------------------
+
+# Store unshrunken results in a named list
+res_list <- list(
+  "45QvsH9" = res_45qvsh9,
+  "81QvsH9" = res_81qvsh9,
+  "81Qvs45Q" = res_81qvs45q
+)
+
+# Store apeglm-shrunken results in a named list
+reslfc_list <- list(
+  "45QvsH9" = reslfc_45qvsh9,
+  "81QvsH9" = reslfc_81qvsh9,
+  "81Qvs45Q" = reslfc_81qvs45q
+)
+
+# Extract gene IDs and mean normalized counts once
+# baseMean is shared across all comparisons
+df_base <- as.data.frame(res_45qvsh9) |>
+  rownames_to_column("ensembl_gene_id") |>
+  dplyr::select(ensembl_gene_id, baseMean)
+
+# Extract all statistical results from unshrunken comparisons
+# Remove redundant baseMean columns and append comparison-specific suffixes
+df_res_list <- lapply(names(res_list), function(comparison) {
+
+  as.data.frame(res_list[[comparison]]) |>
+    rownames_to_column("ensembl_gene_id") |>
+    dplyr::select(-baseMean) |>
+    dplyr::rename_with(
+      ~ paste0(.x, "_", comparison, "_noShrink"),
+      .cols = -ensembl_gene_id
+    )
+})
+
+# Extract only log2 fold changes and associated uncertainty
+# from apeglm-shrunken results to avoid redundant p-values
+df_reslfc_list <- lapply(names(reslfc_list), function(comparison) {
+
+  as.data.frame(reslfc_list[[comparison]]) |>
+    rownames_to_column("ensembl_gene_id") |>
+    dplyr::select(ensembl_gene_id, log2FoldChange, lfcSE) |>
+    dplyr::rename_with(
+      ~ paste0(.x, "_", comparison, "_apeglmShrink"),
+      .cols = -ensembl_gene_id
+    )
+})
+
+# Merge all unshrunken and shrunken results by Ensembl gene ID
+df_res_merged <- Reduce(
+  function(x, y) {
+    dplyr::full_join(x, y, by = "ensembl_gene_id")
+  },
+  c(list(df_base), df_res_list, df_reslfc_list)
+)
+
+# Reorder columns to group unshrunken and shrunken results by comparison
+df_res_merged <- df_res_merged |>
+  dplyr::select(
+    ensembl_gene_id,
+    baseMean,
+    contains("_45QvsH9_"),
+    contains("_81QvsH9_"),
+    contains("_81Qvs45Q_")
+  )
+
+# ------------------------------------------------------------
+# 4. Annotate genes with HGNC symbols
+# ------------------------------------------------------------
+
+# Connect to the human Ensembl BioMart database
+mart <- useMart(
+  biomart = "ensembl",
+  dataset = "hsapiens_gene_ensembl"
+)
+
+# Retrieve HGNC symbols for Ensembl gene IDs
+gene_list <- getBM(
+  filters = "ensembl_gene_id",
+  attributes = c("ensembl_gene_id", "hgnc_symbol"),
+  values = df_res_merged$ensembl_gene_id,
+  mart = mart
+)
+
+# Retain one annotation per Ensembl gene ID
+gene_list <- gene_list |>
+  dplyr::distinct(ensembl_gene_id, .keep_all = TRUE)
+
+# Add HGNC symbols while retaining all genes in the DE results
+df_res_merged <- df_res_merged |>
+  dplyr::left_join(gene_list, by = "ensembl_gene_id") |>
+  dplyr::relocate(hgnc_symbol, .after = ensembl_gene_id)
+
+
+# ------------------------------------------------------------
+# 5. Export results to Excel workbook
+# ------------------------------------------------------------
+
+# Add supplementary table to existing workbook
+addWorksheet(wb, "TableS9")
+writeData(wb, "TableS9", df_res_merged)
+```
+
+## 3B. Volcano plots
+
+```{r}
+# ------------------------------------------------------------
+# 1. Define significance thresholds and plotting parameters
+# ------------------------------------------------------------
+
+# Thresholds for gene selection
+p_threshold <- 0.05
+logfc_threshold <- 0.5
+
+# Minimum adjusted p-value for visualization
+# Caps -log10(padj) at 60
+min_padj <- 1e-60
+
+# Shared axis limits across volcano plots
+volc_xlim <- c(-15, 15)
+volc_ylim <- c(0, 61)
+
+# Colors for genes meeting both significance thresholds
+volc_colors <- c("TRUE" = "red", "FALSE" = "black")
+
+
+# ------------------------------------------------------------
+# 2. Prepare data for volcano plots
+# ------------------------------------------------------------
+
+# Extract shrunken log2 fold changes and original adjusted p-values
+# Identify genes meeting both significance and effect size thresholds
+
+df_volc_45qvsh9 <- as.data.frame(reslfc_45qvsh9) |>
+  mutate(
+    padj = res_45qvsh9$padj,
+    neg_log10_padj = -log10(pmax(padj, min_padj)),
+    significant = padj < p_threshold &
+      abs(log2FoldChange) > logfc_threshold
+  )
+
+df_volc_81qvsh9 <- as.data.frame(reslfc_81qvsh9) |>
+  mutate(
+    padj = res_81qvsh9$padj,
+    neg_log10_padj = -log10(pmax(padj, min_padj)),
+    significant = padj < p_threshold &
+      abs(log2FoldChange) > logfc_threshold
+  )
+
+df_volc_81qvs45q <- as.data.frame(reslfc_81qvs45q) |>
+  mutate(
+    padj = res_81qvs45q$padj,
+    neg_log10_padj = -log10(pmax(padj, min_padj)),
+    significant = padj < p_threshold &
+      abs(log2FoldChange) > logfc_threshold
+  )
+
+
+# ------------------------------------------------------------
+# 3. Volcano plot: 45Q vs H9
+# ------------------------------------------------------------
+
+p_volc_45qvsh9 <- ggplot(
+  df_volc_45qvsh9,
+  aes(x = log2FoldChange, y = neg_log10_padj, color = significant)
+) +
+  geom_point(size = 0.8, na.rm = TRUE) +
+  geom_hline(
+    yintercept = -log10(p_threshold),
+    color = "grey",
+    linetype = "dashed"
+  ) +
+  geom_vline(
+    xintercept = c(-logfc_threshold, logfc_threshold),
+    color = "grey",
+    linetype = "dashed"
+  ) +
+  scale_color_manual(values = volc_colors) +
+  scale_x_continuous(expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  coord_cartesian(xlim = volc_xlim, ylim = volc_ylim) +
+  labs(
+    title = "45Q vs H9",
+    x = "log2FoldChange",
+    y = "-log10(padj)"
+  ) +
+  theme_classic() +
+  theme(legend.position = "none")
+
+
+# ------------------------------------------------------------
+# 4. Volcano plot: 81Q vs H9
+# ------------------------------------------------------------
+
+p_volc_81qvsh9 <- ggplot(
+  df_volc_81qvsh9,
+  aes(x = log2FoldChange, y = neg_log10_padj, color = significant)
+) +
+  geom_point(size = 0.8, na.rm = TRUE) +
+  geom_hline(
+    yintercept = -log10(p_threshold),
+    color = "grey",
+    linetype = "dashed"
+  ) +
+  geom_vline(
+    xintercept = c(-logfc_threshold, logfc_threshold),
+    color = "grey",
+    linetype = "dashed"
+  ) +
+  scale_color_manual(values = volc_colors) +
+  scale_x_continuous(expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  coord_cartesian(xlim = volc_xlim, ylim = volc_ylim) +
+  labs(
+    title = "81Q vs H9",
+    x = "log2FoldChange",
+    y = "-log10(padj)"
+  ) +
+  theme_classic() +
+  theme(legend.position = "none")
+
+
+# ------------------------------------------------------------
+# 5. Volcano plot: 81Q vs 45Q
+# ------------------------------------------------------------
+
+p_volc_81qvs45q <- ggplot(
+  df_volc_81qvs45q,
+  aes(x = log2FoldChange, y = neg_log10_padj, color = significant)
+) +
+  geom_point(size = 0.8, na.rm = TRUE) +
+  geom_hline(
+    yintercept = -log10(p_threshold),
+    color = "grey",
+    linetype = "dashed"
+  ) +
+  geom_vline(
+    xintercept = c(-logfc_threshold, logfc_threshold),
+    color = "grey",
+    linetype = "dashed"
+  ) +
+  scale_color_manual(values = volc_colors) +
+  scale_x_continuous(expand = c(0, 0)) +
+  scale_y_continuous(expand = c(0, 0)) +
+  coord_cartesian(xlim = volc_xlim, ylim = volc_ylim) +
+  labs(
+    title = "81Q vs 45Q",
+    x = "log2FoldChange",
+    y = "-log10(padj)"
+  ) +
+  theme_classic() +
+  theme(legend.position = "none")
+
+
+# ------------------------------------------------------------
+# 6. Combine volcano plots
+# ------------------------------------------------------------
+
+p_volc <- cowplot::plot_grid(
+  p_volc_45qvsh9,
+  p_volc_81qvsh9,
+  p_volc_81qvs45q,
+  nrow = 1,
+  align = "hv"
+)
+
+# Display combined figure
+p_volc
+```
+
+# 4. Gene rankings and biological insights
+
+## 4A. Prepare gene rankings
+
+```{r}
+# ------------------------------------------------------------
+# Prepare ranked gene lists
+# ------------------------------------------------------------
+
+# Rank genes by the DESeq2 Wald test statistic
+# Positive statistics indicate higher expression in the numerator genotype
+# Negative statistics indicate lower expression in the numerator genotype
+# Remove genes with missing statistics and retain Ensembl gene IDs as names
+
+# 45Q vs H9
+gene_list_45qvsh9 <- sort(
+  setNames(res_45qvsh9$stat, rownames(res_45qvsh9)),
+  decreasing = TRUE,
+  na.last = NA
+)
+
+# 81Q vs H9
+gene_list_81qvsh9 <- sort(
+  setNames(res_81qvsh9$stat, rownames(res_81qvsh9)),
+  decreasing = TRUE,
+  na.last = NA
+)
+
+# 81Q vs 45Q
+gene_list_81qvs45q <- sort(
+  setNames(res_81qvs45q$stat, rownames(res_81qvs45q)),
+  decreasing = TRUE,
+  na.last = NA
+)
+```
+
+## 4B. GO GSEA analysis
+
+```{r go_bp_gsea_analysis}
+# ------------------------------------------------------------
+# 1. GO gene set enrichment analysis (GSEA)
+# ------------------------------------------------------------
+
+# Perform GSEA using genes ranked by the DESeq2 Wald statistic
+# Restrict analysis to GO Biological Process (BP) terms
+# Use Ensembl gene IDs and a significance cutoff of 0.05
+
+gsea_p_threshold <- 0.05
+
+# 45Q vs H9
+gse_45qvsh9 <- gseGO(
+  geneList = gene_list_45qvsh9,
+  OrgDb = org.Hs.eg.db,
+  ont = "BP",
+  keyType = "ENSEMBL",
+  pvalueCutoff = gsea_p_threshold,
+  verbose = FALSE
+)
+
+# 81Q vs H9
+gse_81qvsh9 <- gseGO(
+  geneList = gene_list_81qvsh9,
+  OrgDb = org.Hs.eg.db,
+  ont = "BP",
+  keyType = "ENSEMBL",
+  pvalueCutoff = gsea_p_threshold,
+  verbose = FALSE
+)
+
+# 81Q vs 45Q
+gse_81qvs45q <- gseGO(
+  geneList = gene_list_81qvs45q,
+  OrgDb = org.Hs.eg.db,
+  ont = "BP",
+  keyType = "ENSEMBL",
+  pvalueCutoff = gsea_p_threshold,
+  verbose = FALSE
+)
+
+
+# ------------------------------------------------------------
+# 2. Calculate pairwise GO term similarity
+# ------------------------------------------------------------
+
+# Calculate similarity between enriched GO terms for enrichment maps
+# Use the default Jaccard similarity coefficient
+
+gse_45qvsh9 <- pairwise_termsim(
+  gse_45qvsh9,
+  showCategory = nrow(gse_45qvsh9)
+)
+
+gse_81qvsh9 <- pairwise_termsim(
+  gse_81qvsh9,
+  showCategory = nrow(gse_81qvsh9)
+)
+
+gse_81qvs45q <- pairwise_termsim(
+  gse_81qvs45q,
+  showCategory = nrow(gse_81qvs45q)
+)
+
+# Save GSEA objects, including pairwise term similarity matrices
+saveRDS(gse_45qvsh9, "output_R_O4sorted/gse_45qvsh9.rds")
+saveRDS(gse_81qvsh9, "output_R_O4sorted/gse_81qvsh9.rds")
+saveRDS(gse_81qvs45q, "output_R_O4sorted/gse_81qvs45q.rds")
+
+
+
+
+# Read in GSEA objects
+gse_45qvsh9 <- readRDS("output_R_O4sorted/gse_45qvsh9.rds")
+gse_81qvsh9 <- readRDS("output_R_O4sorted/gse_81qvsh9.rds")
+gse_81qvs45q <- readRDS("output_R_O4sorted/gse_81qvs45q.rds")
+
+# Convert GSEA results to data frames for visualization and export
+df_gse_45qvsh9 <- as.data.frame(gse_45qvsh9)
+df_gse_81qvsh9 <- as.data.frame(gse_81qvsh9)
+df_gse_81qvs45q <- as.data.frame(gse_81qvs45q)
+
+# ------------------------------------------------------------
+# 3. Select GO terms for visualization
+# ------------------------------------------------------------
+
+# Define GO terms of interest and assign consistent colors
+# across all genotype comparisons
+go_terms <- c(
+  "DNA-templated DNA replication" = "#66C2A5",
+  "regulation of glial cell differentiation" = "#FC8D62",
+  "regulation of actin filament bundle assembly" = "#8DA0CB",
+  "cilium or flagellum-dependent cell motility" = "#BC80BD",
+  "regulation of cholesterol transport" = "#E78AC3",
+  "myelination in peripheral nervous system" = "#A6D854",
+  "metaphase/anaphase transition of mitotic cell cycle" = "#FFD92F"
+)
+
+# Extract GO term IDs for selected terms in each comparison
+go_ids_45qvsh9 <- df_gse_45qvsh9$ID[
+  df_gse_45qvsh9$Description %in% names(go_terms)
+]
+
+go_ids_81qvsh9 <- df_gse_81qvsh9$ID[
+  df_gse_81qvsh9$Description %in% names(go_terms)
+]
+
+go_ids_81qvs45q <- df_gse_81qvs45q$ID[
+  df_gse_81qvs45q$Description %in% names(go_terms)
+]
+
+
+# ------------------------------------------------------------
+# 4. Generate enrichment score plots
+# ------------------------------------------------------------
+
+# Visualize running enrichment scores for selected GO terms
+# Display only the enrichment score curves (subplots = 1)
+# Use consistent colors and y-axis limits across comparisons
+
+# 45Q vs H9
+p_gsea_45qvsh9 <- gseaplot2(
+  gse_45qvsh9,
+  geneSetID = go_ids_45qvsh9,
+  subplots = 1
+) +
+  scale_color_manual(values = go_terms) +
+  scale_x_continuous(name = "Gene rank") +
+  scale_y_continuous(
+    limits = c(-0.8, 0.8),
+    expand = c(0, 0)
+  ) +
+  labs(title = "45Q vs H9") +
+  theme_classic() +
+  theme(
+    legend.position = "top",
+    legend.title = element_blank(),
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank()
+  )
+
+# 81Q vs H9
+p_gsea_81qvsh9 <- gseaplot2(
+  gse_81qvsh9,
+  geneSetID = go_ids_81qvsh9,
+  subplots = 1
+) +
+  scale_color_manual(values = go_terms) +
+  scale_x_continuous(name = "Gene rank") +
+  scale_y_continuous(
+    limits = c(-0.8, 0.8),
+    expand = c(0, 0)
+  ) +
+  labs(title = "81Q vs H9") +
+  theme_classic() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank()
+  )
+
+# 81Q vs 45Q
+p_gsea_81qvs45q <- gseaplot2(
+  gse_81qvs45q,
+  geneSetID = go_ids_81qvs45q,
+  subplots = 1
+) +
+  scale_color_manual(values = go_terms) +
+  scale_x_continuous(name = "Gene rank") +
+  scale_y_continuous(
+    limits = c(-0.8, 0.8),
+    expand = c(0, 0)
+  ) +
+  labs(title = "81Q vs 45Q") +
+  theme_classic() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank()
+  )
+
+
+# ------------------------------------------------------------
+# 5. Combine enrichment score plots
+# ------------------------------------------------------------
+
+# Identify selected GO terms present in at least one comparison
+# This ensures that the shared legend includes all displayed terms
+displayed_terms <- unique(c(
+  df_gse_45qvsh9$Description[df_gse_45qvsh9$ID %in% go_ids_45qvsh9],
+  df_gse_81qvsh9$Description[df_gse_81qvsh9$ID %in% go_ids_81qvsh9],
+  df_gse_81qvs45q$Description[df_gse_81qvs45q$ID %in% go_ids_81qvs45q]
+))
+
+# Create a separate plot for extracting the shared legend
+df_gsea_legend <- data.frame(
+  term = factor(displayed_terms, levels = names(go_terms))
+)
+
+p_gsea_legend <- ggplot(
+  df_gsea_legend,
+  aes(x = 1, y = 1, color = term)
+) +
+  geom_line(aes(group = term), linewidth = 1) +
+  geom_point(shape = 15, size = 3) +
+  scale_color_manual(values = go_terms) +
+  guides(color = guide_legend(nrow = 3, byrow = TRUE)) +
+  theme_void() +
+  theme(
+    legend.position = "bottom",
+    legend.title = element_blank()
+  )
+
+gsea_legend <- cowplot::get_legend(p_gsea_legend)
+
+# Arrange enrichment score plots side by side
+p_gsea_grid <- cowplot::plot_grid(
+  p_gsea_45qvsh9 + theme(legend.position = "none"),
+  p_gsea_81qvsh9 + theme(legend.position = "none"),
+  p_gsea_81qvs45q + theme(legend.position = "none"),
+  nrow = 1,
+  align = "hv"
+)
+
+# Combine plots with the shared GO term legend
+p_gsea <- cowplot::plot_grid(
+  p_gsea_grid,
+  gsea_legend,
+  ncol = 1,
+  rel_heights = c(1, 0.4)
+)
+
+# Display combined figure
+p_gsea
+ ```
+
+```{r go_bp_clustering}
+# ------------------------------------------------------------
+# 1. Extract significantly enriched GO terms
+# ------------------------------------------------------------
+
+# Combine GSEA results across all three genotype comparisons
+df_gse_go <- dplyr::bind_rows(
+  df_gse_45qvsh9 |> mutate(Comparison = "45Q vs H9"),
+  df_gse_81qvsh9 |> mutate(Comparison = "81Q vs H9"),
+  df_gse_81qvs45q |> mutate(Comparison = "81Q vs 45Q")
+) |>
+  dplyr::relocate(Comparison, .before = 1)
+
+# Retain GO terms significantly enriched in at least one comparison
+df_gse_sig <- df_gse_go |>
+  dplyr::filter(p.adjust < gsea_p_threshold)
+
+# Extract unique GO terms and descriptions
+df_go_terms <- df_gse_sig |>
+  dplyr::select(ID, Description) |>
+  dplyr::distinct(ID, .keep_all = TRUE)
+
+go_ids <- df_go_terms$ID
+
+# Inspect number of unique significantly enriched GO terms
+length(go_ids)
+
+
+# ------------------------------------------------------------
+# 2. Retrieve GO term gene annotations
+# ------------------------------------------------------------
+
+# Retrieve Ensembl gene IDs annotated to each GO term
+# GOALL includes direct and inherited GO annotations
+df_go_annotations <- AnnotationDbi::select(
+  org.Hs.eg.db,
+  keys = go_ids,
+  columns = "ENSEMBL",
+  keytype = "GOALL"
+) |>
+  dplyr::filter(!is.na(ENSEMBL)) |>
+  dplyr::distinct(GOALL, ENSEMBL)
+
+# Create a named list of annotated genes for each GO term
+go_gene_sets <- split(
+  df_go_annotations$ENSEMBL,
+  df_go_annotations$GOALL
+)
+
+# Check whether all significant GO terms have gene annotations
+setdiff(go_ids, names(go_gene_sets))
+
+# Inspect the number of annotated genes per GO term
+summary(lengths(go_gene_sets))
+
+
+# ------------------------------------------------------------
+# 3. Calculate pairwise Jaccard similarity
+# ------------------------------------------------------------
+
+# Define unique GO terms and annotated genes
+go_ids_annotated <- names(go_gene_sets)
+annotated_genes <- unique(df_go_annotations$ENSEMBL)
+
+# Create a binary membership matrix (GO terms x genes)
+# 1 indicates that a gene is annotated to the corresponding GO term
+go_membership <- Matrix::sparseMatrix(
+  i = match(df_go_annotations$GOALL, go_ids_annotated),
+  j = match(df_go_annotations$ENSEMBL, annotated_genes),
+  x = 1,
+  dims = c(length(go_ids_annotated), length(annotated_genes)),
+  dimnames = list(go_ids_annotated, annotated_genes)
+)
+
+# Calculate the number of genes shared between each pair of GO terms
+go_intersection <- as.matrix(tcrossprod(go_membership))
+
+# Calculate the total number of annotated genes per GO term
+go_sizes <- Matrix::rowSums(go_membership)
+
+# Calculate the number of unique genes in each pair of GO terms
+go_union <- outer(go_sizes, go_sizes, "+") - go_intersection
+
+# Calculate the Jaccard similarity matrix
+go_jaccard <- go_intersection / go_union
+
+# Convert Jaccard similarity to Jaccard distance
+go_distance <- as.dist(1 - go_jaccard)
+
+
+# ------------------------------------------------------------
+# 4. Hierarchical clustering of GO terms
+# ------------------------------------------------------------
+
+# Cluster GO terms based on Jaccard distance
+hc_go <- hclust(
+  go_distance,
+  method = "average"
+)
+
+# Visualize hierarchical clustering
+plot(
+  hc_go,
+  labels = FALSE,
+  hang = -1,
+  main = "Hierarchical clustering of enriched GO terms",
+  xlab = "GO terms",
+  ylab = "Jaccard distance",
+  sub = ""
+)
+
+
+# ------------------------------------------------------------
+# 5. Heatmap of pairwise GO term similarity
+# ------------------------------------------------------------
+
+# Define a similarity color palette
+jaccard_colors <- colorRampPalette(
+  c("white", "#08519C")
+)(100)
+
+# Visualize pairwise similarity using hierarchical clustering
+pheatmap(
+  go_jaccard,
+  cluster_rows = hc_go,
+  cluster_cols = hc_go,
+  show_rownames = FALSE,
+  show_colnames = FALSE,
+  color = jaccard_colors,
+  breaks = seq(0, 1, length.out = 101),
+  border_color = NA,
+  main = "Jaccard similarity of enriched GO terms"
+)
+
+
+# ------------------------------------------------------------
+# 6. Assign GO terms to clusters
+# ------------------------------------------------------------
+
+# Define a dendrogram cut height
+# Lower values produce smaller, more homogeneous clusters
+go_cut_height <- 0.9
+
+# Assign each GO term to a cluster
+go_clusters <- cutree(
+  hc_go,
+  h = go_cut_height
+)
+
+# Create a data frame with GO term cluster assignments
+df_go_clusters <- data.frame(
+  ID = names(go_clusters),
+  Cluster = as.integer(go_clusters)
+) |>
+  dplyr::left_join(df_go_terms, by = "ID") |>
+  dplyr::mutate(
+    n_annotated_genes = as.integer(go_sizes[ID])
+  ) |>
+  dplyr::arrange(Cluster, Description)
+
+# Inspect the number and size of clusters
+length(unique(df_go_clusters$Cluster))
+table(df_go_clusters$Cluster)
+
+# Add cluster assignments to the significant GSEA results
+df_gse_clustered <- df_gse_sig |>
+  dplyr::left_join(
+    df_go_clusters |> dplyr::select(ID, Cluster),
+    by = "ID"
+  ) |>
+  dplyr::relocate(Cluster, .after = Comparison) |>
+  dplyr::arrange(Cluster, Comparison, p.adjust)
+
+# Inspect the clusters
+View(df_go_clusters)
+
+
+# ------------------------------------------------------------
+# 7. Save GO term clustering results
+# ------------------------------------------------------------
+
+saveRDS(
+  go_jaccard,
+  "output_R_O4sorted/go_jaccard.rds"
+)
+
+saveRDS(
+  hc_go,
+  "output_R_O4sorted/hc_go.rds"
+)
+
+saveRDS(
+  df_go_clusters,
+  "output_R_O4sorted/df_go_clusters.rds"
+)
+
+saveRDS(
+  df_gse_clustered,
+  "output_R_O4sorted/df_gse_clustered.rds"
+)
+
+
+# ------------------------------------------------------------
+# 8. Identify representative GO terms
+# ------------------------------------------------------------
+
+# Calculate the mean within-cluster Jaccard similarity for each GO term
+df_go_clusters$mean_jaccard <- NA_real_
+
+for (cluster_id in unique(df_go_clusters$Cluster)) {
+
+  # Extract GO IDs belonging to the current cluster
+  cluster_ids <- df_go_clusters$ID[
+    df_go_clusters$Cluster == cluster_id
+  ]
+
+  # Extract within-cluster Jaccard similarity matrix
+  cluster_jaccard <- go_jaccard[
+    cluster_ids, cluster_ids, drop = FALSE
+  ]
+
+  # Exclude self-similarity when calculating mean similarity
+  diag(cluster_jaccard) <- NA_real_
+
+  # Assign mean similarity to each GO term
+  df_go_clusters$mean_jaccard[
+    df_go_clusters$Cluster == cluster_id
+  ] <- rowMeans(cluster_jaccard, na.rm = TRUE)
+}
+
+# Assign NA to singleton clusters (no other terms for comparison)
+df_go_clusters$mean_jaccard[
+  is.nan(df_go_clusters$mean_jaccard)
+] <- NA_real_
+
+# Select the most central GO term within each cluster
+df_go_representative <- df_go_clusters |>
+  dplyr::group_by(Cluster) |>
+  dplyr::slice_max(mean_jaccard, n = 1, with_ties = FALSE) |>
+  dplyr::ungroup() |>
+  dplyr::select(
+    Cluster,
+    Representative_ID = ID,
+    Representative_term = Description
+  )
+
+
+# ------------------------------------------------------------
+# 9. Summarize cluster composition
+# ------------------------------------------------------------
+
+# Calculate the total number of unique GO terms per cluster
+df_cluster_sizes <- df_go_clusters |>
+  dplyr::count(Cluster, name = "n_GO_terms")
+
+# Count significantly enriched GO terms per cluster and comparison
+df_cluster_comparisons <- df_gse_clustered |>
+  dplyr::distinct(Cluster, Comparison, ID) |>
+  dplyr::count(Cluster, Comparison, name = "n_terms") |>
+  tidyr::pivot_wider(
+    names_from = Comparison,
+    values_from = n_terms,
+    values_fill = 0
+  )
+
+# Combine cluster sizes, representative terms and comparison-specific counts
+df_cluster_summary <- df_cluster_sizes |>
+  dplyr::left_join(df_go_representative, by = "Cluster") |>
+  dplyr::left_join(df_cluster_comparisons, by = "Cluster") |>
+  dplyr::arrange(desc(n_GO_terms))
+
+# Inspect cluster summary table
+View(df_cluster_summary)
+
+utils::write.csv(df_cluster_summary, "output_R_O4sorted/cluster_summary.csv")
+
+# ------------------------------------------------------------
+# 10. Visualize cluster size distribution
+# ------------------------------------------------------------
+
+# Plot the distribution of cluster sizes
+p_cluster_sizes <- ggplot(
+  df_cluster_summary,
+  aes(x = n_GO_terms)
+) +
+  geom_histogram(
+    binwidth = 1,
+    boundary = 0.5,
+    fill = "grey60",
+    color = "white"
+  ) +
+  labs(
+    x = "Number of GO terms per cluster",
+    y = "Number of clusters"
+  ) +
+  theme_classic()
+
+p_cluster_sizes
+
+
+# ------------------------------------------------------------
+# 11. Summarize cluster size distribution
+# ------------------------------------------------------------
+
+df_cluster_stats <- df_cluster_summary |>
+  dplyr::summarise(
+    n_clusters = n(),
+    total_GO_terms = sum(n_GO_terms),
+    median_cluster_size = median(n_GO_terms),
+    mean_cluster_size = mean(n_GO_terms),
+    max_cluster_size = max(n_GO_terms),
+    n_singletons = sum(n_GO_terms == 1),
+    pct_singletons = 100 * mean(n_GO_terms == 1),
+    n_clusters_min5 = sum(n_GO_terms >= 5),
+    n_clusters_min10 = sum(n_GO_terms >= 10),
+    pct_terms_top20 = 100 * sum(
+      head(sort(n_GO_terms, decreasing = TRUE), 20)
+    ) / sum(n_GO_terms)
+  )
+
+View(df_cluster_stats)
+```
+
+```{r go_bp_diverging_stacked_bar_plot}
+# ------------------------------------------------------------
+# 1. Add representative cluster labels
+# ------------------------------------------------------------
+
+# Use the representative GO term as a readable cluster label
+df_plot_clusters <- df_gse_clustered |>
+  dplyr::left_join(
+    df_cluster_summary |>
+      dplyr::select(Cluster, Representative_term, n_GO_terms),
+    by = "Cluster"
+  ) |>
+  dplyr::mutate(
+    cluster_label = paste0(
+      "C", Cluster, ": ",
+      stringr::str_trunc(Representative_term, width = 60),
+      " (n=", n_GO_terms, ")"
+    )
+  )
+
+# ------------------------------------------------------------
+# 2. Classify enrichment direction
+# ------------------------------------------------------------
+
+# Classify each significant GO term by the sign of its NES
+df_plot_clusters <- df_plot_clusters |>
+  dplyr::mutate(
+    direction = dplyr::case_when(
+      NES > 0 ~ "Positive",
+      NES < 0 ~ "Negative",
+      TRUE ~ "Zero"
+    )
+  ) |>
+  dplyr::filter(direction != "Zero")
+
+# ------------------------------------------------------------
+# 3. Count terms per cluster, contrast and direction
+# ------------------------------------------------------------
+
+# Count unique positively and negatively enriched GO terms
+# Retain the total number of GO terms per cluster
+df_bar <- df_plot_clusters |>
+  dplyr::distinct(Cluster, Comparison, ID, .keep_all = TRUE) |>
+  dplyr::count(
+    Cluster, cluster_label, Comparison, direction, n_GO_terms,
+    name = "n_terms"
+  ) |>
+  dplyr::mutate(
+    # Normalize by the total number of unique GO terms in the cluster
+    proportion = n_terms / n_GO_terms,
+
+    # Display negatively enriched terms to the left of zero
+    proportion_plot = ifelse(
+      direction == "Negative",
+      -proportion,
+      proportion
+    )
+  )
+
+
+# ------------------------------------------------------------
+# 4. Order clusters
+# ------------------------------------------------------------
+
+# Order clusters by size, then cluster number
+cluster_order <- df_cluster_summary |>
+  dplyr::arrange(desc(n_GO_terms), Cluster) |>
+  dplyr::mutate(
+    cluster_label = paste0(
+      "C", Cluster, ": ",
+      stringr::str_trunc(Representative_term, width = 60),
+      " (n=", n_GO_terms, ")"
+    )
+  ) |>
+  dplyr::pull(cluster_label)
+
+df_bar$cluster_label <- factor(
+  df_bar$cluster_label,
+  levels = rev(cluster_order)
+)
+
+# Set contrast order explicitly
+df_bar$Comparison <- factor(
+  df_bar$Comparison,
+  levels = c("45Q vs H9", "81Q vs H9", "81Q vs 45Q")
+)
+
+# ------------------------------------------------------------
+# 5. Plot diverging stacked bars
+# ------------------------------------------------------------
+
+p_cluster_direction <- ggplot(
+  df_bar,
+  aes(x = proportion_plot, y = cluster_label, fill = direction)
+) +
+  geom_col(width = 0.8) +
+  facet_grid(
+    rows = vars(),
+    cols = vars(Comparison),
+    scales = "fixed",
+    space = "fixed"
+  ) +
+  geom_vline(xintercept = 0, color = "black", linewidth = 0.3) +
+  scale_fill_manual(
+    values = c(
+      "Negative" = "#3B6FB6",
+      "Positive" = "#C43C39"
+    )
+  ) +
+  scale_x_continuous(
+    limits = c(-1, 1),
+    breaks = c(-1, -0.5, 0, 0.5, 1),
+    labels = c("100%", "50%", "0%", "50%", "100%"),
+    expand = c(0, 0)
+  ) +
+  labs(
+    x = "Proportion of GO terms within cluster",
+    y = "GO cluster",
+    fill = NULL
+  ) +
+  theme_classic() +
+  theme(
+    legend.position = "top",
+    strip.background = element_blank(),
+    strip.text = element_text(face = "bold"),
+    axis.text.y = element_text(size = 6)
+  )
+
+p_cluster_direction
+
+ggsave(
+  filename = "output_R_O4sorted/figures/cluster_direction_barplot.png",
+  plot = p_cluster_direction,
+  units = "cm",
+  height = 45,
+  width = 22,
+  dpi = 300
+)
+```
+
+```{r go_bp_cluster_level_gseaplots}
+# ------------------------------------------------------------
+# 1. Prepare cluster-level GSEA visualization
+# ------------------------------------------------------------
+
+# Store GSEA objects in a named list in the desired contrast order
+gse_list <- list(
+  "45Q vs H9" = gse_45qvsh9,
+  "81Q vs H9" = gse_81qvsh9,
+  "81Q vs 45Q" = gse_81qvs45q
+)
+
+# Define output directory for cluster-specific figures
+cluster_plot_dir <- "output_R_O4sorted/figures/GSEA_clusters"
+
+dir.create(
+  cluster_plot_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# Select clusters to visualize, ordered by decreasing cluster size
+clusters_to_plot <- df_cluster_summary$Cluster
+
+
+# ------------------------------------------------------------
+# 2. Generate enrichment score plots for each GO cluster
+# ------------------------------------------------------------
+
+for (cluster_id in clusters_to_plot) {
+
+  # Extract all GO terms belonging to the current cluster
+  df_current_cluster <- df_go_clusters |>
+    dplyr::filter(Cluster == cluster_id) |>
+    dplyr::arrange(Description)
+
+  # Extract cluster summary information
+  cluster_info <- df_cluster_summary |>
+    dplyr::filter(Cluster == cluster_id)
+
+  n_terms <- nrow(df_current_cluster)
+
+  # Assign a unique color to each GO term within the cluster
+  # Maintain the same colors across all three contrasts
+  cluster_colors <- setNames(
+    grDevices::hcl.colors(n_terms, palette = "Dark 3"),
+    df_current_cluster$Description
+  )
+
+  # Initialize list to store the three contrast-specific plots
+  cluster_plots <- list()
+
+
+  # ----------------------------------------------------------
+  # Generate enrichment score plot for each contrast
+  # ----------------------------------------------------------
+
+  for (comparison in names(gse_list)) {
+
+    # Select significantly enriched GO terms for this contrast
+    df_current_gsea <- df_gse_clustered |>
+      dplyr::filter(
+        Cluster == cluster_id,
+        Comparison == comparison
+      )
+
+    go_ids <- unique(df_current_gsea$ID)
+
+    # Generate enrichment score plot if significant terms are present
+    if (length(go_ids) > 0) {
+
+      cluster_plots[[comparison]] <- gseaplot2(
+        gse_list[[comparison]],
+        geneSetID = go_ids,
+        subplots = 1
+      ) +
+        scale_color_manual(values = cluster_colors) +
+        scale_x_continuous(name = "Gene rank") +
+        scale_y_continuous(
+          limits = c(-1, 1),
+          breaks = seq(-1, 1, 0.5),
+          expand = c(0, 0)
+        ) +
+        labs(
+          title = comparison,
+          y = "Running enrichment score"
+        ) +
+        theme_classic() +
+        theme(
+          legend.position = "none",
+          axis.text.x = element_blank(),
+          axis.ticks.x = element_blank()
+        )
+
+      cluster_plots[[comparison]]$layers[[1]]$aes_params$linewidth <- 0.3
+
+    } else {
+
+      # Retain an empty panel if no terms are significantly enriched
+      cluster_plots[[comparison]] <- ggplot() +
+        annotate(
+          "text",
+          x = 0.5,
+          y = 0,
+          label = "No significant GO terms",
+          color = "grey50",
+          size = 3.5
+        ) +
+        scale_x_continuous(
+          name = "Gene rank",
+          limits = c(0, 1)
+        ) +
+        scale_y_continuous(
+          limits = c(-1, 1),
+          breaks = seq(-1, 1, 0.5),
+          expand = c(0, 0)
+        ) +
+        labs(
+          title = comparison,
+          y = "Running enrichment score"
+        ) +
+        theme_classic() +
+        theme(
+          axis.text.x = element_blank(),
+          axis.ticks.x = element_blank()
+        )
+    }
+  }
+
+
+  # ----------------------------------------------------------
+  # Combine contrast-specific plots and shared legend
+  # ----------------------------------------------------------
+
+  # Arrange the three contrasts side by side
+  p_cluster_grid <- cowplot::plot_grid(
+    plotlist = cluster_plots,
+    nrow = 1,
+    align = "hv",
+    axis = "tblr"
+  )
+
+  # Generate a descriptive cluster title
+  cluster_title <- cowplot::ggdraw() +
+    cowplot::draw_label(
+      paste0(
+        "Cluster ", cluster_id, ": ",
+        cluster_info$Representative_term,
+        " (n = ", n_terms, ")"
+      ),
+      fontface = "bold",
+      size = 11
+    )
+
+  # Combine title, enrichment plots and shared legend
+  p_cluster_combined <- cowplot::plot_grid(
+    cluster_title,
+    p_cluster_grid,
+    ncol = 1,
+    rel_heights = c(1, 7)
+  )
+
+
+  # ----------------------------------------------------------
+  # Save cluster-specific figure
+  # ----------------------------------------------------------
+
+  ggsave(
+    filename = file.path(
+      cluster_plot_dir,
+      sprintf("Cluster_%03d.png", cluster_id)
+    ),
+    plot = p_cluster_combined,
+    units = "cm",
+    width = 30,
+    height = 8,
+    dpi = 300
+  )
+}
+```
+
+## 4C. Interactome analysis
+```{r ppi_file_prep}
+# ------------------------------------------------------------
+# 1. Load STRING physical protein-protein interactions
+# ------------------------------------------------------------
+
+# Load human physical protein-protein interactions from STRING v12.0
+dt_string <- fread("9606.protein.physical.links.v12.0.txt.gz")
+
+# Remove the human taxonomy ID prefix from STRING protein IDs
+# Retain Ensembl protein identifiers (ENSP)
+dt_string[, protein1 := sub("^9606\\.", "", protein1)]
+dt_string[, protein2 := sub("^9606\\.", "", protein2)]
+
+# Extract all unique proteins represented in the physical interaction network
+dt_string_ensp <- sort(unique(c(
+  dt_string$protein1,
+  dt_string$protein2
+)))
+
+# Inspect STRING interaction data and number of unique proteins
+head(dt_string)
+length(dt_string_ensp)
+
+
+# ------------------------------------------------------------
+# 2. Retrieve Ensembl gene-to-protein mappings
+# ------------------------------------------------------------
+
+# Connect to the human Ensembl BioMart database
+mart <- useMart(
+  biomart = "ensembl",
+  dataset = "hsapiens_gene_ensembl"
+)
+
+# Retrieve protein IDs and canonical transcript status
+# for all genes included in the differential expression analysis
+peptide_info <- getBM(
+  attributes = c(
+    "ensembl_gene_id",
+    "ensembl_peptide_id",
+    "transcript_is_canonical"
+  ),
+  filters = "ensembl_gene_id",
+  values = df_res_merged$ensembl_gene_id,
+  mart = mart
+)
+
+# Identify proteins represented in the STRING physical interaction network
+peptide_info <- peptide_info |>
+  dplyr::mutate(
+    in_string = ensembl_peptide_id %in% dt_string_ensp
+  )
+
+
+# ------------------------------------------------------------
+# 3. Assess STRING coverage
+# ------------------------------------------------------------
+
+# Determine whether each gene has at least one protein in STRING
+df_string_coverage <- peptide_info |>
+  dplyr::group_by(ensembl_gene_id) |>
+  dplyr::summarise(
+    n_peptides = n_distinct(
+      ensembl_peptide_id[
+        !is.na(ensembl_peptide_id) & ensembl_peptide_id != ""
+      ]
+    ),
+    n_peptides_in_string = n_distinct(
+      ensembl_peptide_id[in_string]
+    ),
+    in_string = any(in_string),
+    .groups = "drop"
+  )
+
+# Include genes without a returned Ensembl protein mapping
+df_string_coverage <- df_res_merged |>
+  dplyr::distinct(ensembl_gene_id) |>
+  dplyr::left_join(
+    df_string_coverage,
+    by = "ensembl_gene_id"
+  ) |>
+  tidyr::replace_na(list(
+    n_peptides = 0L,
+    n_peptides_in_string = 0L,
+    in_string = FALSE
+  ))
+
+# Summarize gene coverage in STRING
+df_string_coverage |>
+  dplyr::summarise(
+    n_genes = n(),
+    n_genes_with_peptide = sum(n_peptides > 0),
+    n_genes_in_string = sum(in_string),
+    pct_genes_in_string = 100 * mean(in_string)
+  )
+
+# Inspect distribution of STRING-associated proteins per gene
+table(df_string_coverage$n_peptides_in_string)
+
+
+# ------------------------------------------------------------
+# 4. Select representative proteins
+# ------------------------------------------------------------
+
+# Select one protein per Ensembl gene using the following priorities:
+# 1. Protein is represented in the STRING physical interaction network
+# 2. Protein corresponds to the canonical transcript
+# 3. Ensembl protein ID as a deterministic tie-breaker
+
+best_peptide_info <- peptide_info |>
+  dplyr::filter(
+    !is.na(ensembl_peptide_id),
+    ensembl_peptide_id != ""
+  ) |>
+  dplyr::group_by(ensembl_gene_id) |>
+  dplyr::arrange(
+    desc(in_string),
+    desc(transcript_is_canonical),
+    ensembl_peptide_id,
+    .by_group = TRUE
+  ) |>
+  dplyr::slice_head(n = 1) |>
+  dplyr::ungroup()
+
+# Verify that each gene is represented only once
+stopifnot(!anyDuplicated(best_peptide_info$ensembl_gene_id))
+
+# Inspect representative protein mappings
+head(best_peptide_info)
+table(best_peptide_info$in_string)
+
+
+# ------------------------------------------------------------
+# 5. Integrate DESeq2 Wald statistics
+# ------------------------------------------------------------
+
+# Extract unshrunken Wald test statistics and associate each gene
+# with its representative Ensembl protein identifier
+
+# 45Q vs H9
+df_ppi_45qvsh9 <- best_peptide_info |>
+  dplyr::inner_join(
+    as.data.frame(res_45qvsh9) |>
+      tibble::rownames_to_column("ensembl_gene_id") |>
+      dplyr::select(ensembl_gene_id, stat),
+    by = "ensembl_gene_id"
+  )
+
+# 81Q vs H9
+df_ppi_81qvsh9 <- best_peptide_info |>
+  dplyr::inner_join(
+    as.data.frame(res_81qvsh9) |>
+      tibble::rownames_to_column("ensembl_gene_id") |>
+      dplyr::select(ensembl_gene_id, stat),
+    by = "ensembl_gene_id"
+  )
+
+# 81Q vs 45Q
+df_ppi_81qvs45q <- best_peptide_info |>
+  dplyr::inner_join(
+    as.data.frame(res_81qvs45q) |>
+      tibble::rownames_to_column("ensembl_gene_id") |>
+      dplyr::select(ensembl_gene_id, stat),
+    by = "ensembl_gene_id"
+  )
+
+
+# ------------------------------------------------------------
+# 6. Save protein-level differential expression data
+# ------------------------------------------------------------
+
+fwrite(
+  df_ppi_45qvsh9,
+  "output_R_O4sorted/data_ppi_45QvsH9.csv"
+)
+
+fwrite(
+  df_ppi_81qvsh9,
+  "output_R_O4sorted/data_ppi_81QvsH9.csv"
+)
+
+fwrite(
+  df_ppi_81qvs45q,
+  "output_R_O4sorted/data_ppi_81Qvs45Q.csv"
+)
+
+
+# ------------------------------------------------------------
+# 7. Define protein selection threshold
+# ------------------------------------------------------------
+
+# Select proteins based on the corresponding gene's Wald statistic
+# Positive statistics indicate higher expression in the numerator genotype
+# Negative statistics indicate lower expression in the numerator genotype
+
+p_threshold <- 0.01
+wald_threshold <- qnorm(1 - p_threshold / 2)
+
+
+# ------------------------------------------------------------
+# 8. Define background protein set
+# ------------------------------------------------------------
+
+# Use proteins represented in the STRING physical interaction network
+# Restrict the background to genes with valid Wald statistics
+
+ppi_background <- df_ppi_45qvsh9 |>
+  dplyr::filter(in_string, is.finite(stat)) |>
+  dplyr::distinct(ensembl_peptide_id) |>
+  dplyr::pull(ensembl_peptide_id)
+
+
+# ------------------------------------------------------------
+# 9. Define comparison-specific protein sets
+# ------------------------------------------------------------
+
+# 45Q vs H9: negatively associated proteins
+ppi_45qvsh9_neg <- df_ppi_45qvsh9 |>
+  dplyr::filter(in_string, stat <= -wald_threshold) |>
+  dplyr::distinct(ensembl_peptide_id) |>
+  dplyr::pull(ensembl_peptide_id)
+
+# 45Q vs H9: negative control for negatively associated proteins
+ppi_45qvsh9_neg_ctrl <- df_ppi_45qvsh9 |>
+  dplyr::filter(in_string, is.finite(stat)) |>
+  dplyr::arrange(abs(stat)) |>
+  dplyr::distinct(ensembl_peptide_id, .keep_all = TRUE) |>
+  dplyr::slice_head(n = length(ppi_45qvsh9_neg)) |>
+  dplyr::pull(ensembl_peptide_id)
+
+# 45Q vs H9: positively associated proteins
+ppi_45qvsh9_pos <- df_ppi_45qvsh9 |>
+  dplyr::filter(in_string, stat >= wald_threshold) |>
+  dplyr::distinct(ensembl_peptide_id) |>
+  dplyr::pull(ensembl_peptide_id)
+
+# 45Q vs H9: negative control for positively associated proteins
+ppi_45qvsh9_pos_ctrl <- df_ppi_45qvsh9 |>
+  dplyr::filter(in_string, is.finite(stat)) |>
+  dplyr::arrange(abs(stat)) |>
+  dplyr::distinct(ensembl_peptide_id, .keep_all = TRUE) |>
+  dplyr::slice_head(n = length(ppi_45qvsh9_pos)) |>
+  dplyr::pull(ensembl_peptide_id)
+
+
+# 81Q vs H9: negatively associated proteins
+ppi_81qvsh9_neg <- df_ppi_81qvsh9 |>
+  dplyr::filter(in_string, stat <= -wald_threshold) |>
+  dplyr::distinct(ensembl_peptide_id) |>
+  dplyr::pull(ensembl_peptide_id)
+
+# 81Q vs H9: negative control for negatively associated proteins
+ppi_81qvsh9_neg_ctrl <- df_ppi_81qvsh9 |>
+  dplyr::filter(in_string, is.finite(stat)) |>
+  dplyr::arrange(abs(stat)) |>
+  dplyr::distinct(ensembl_peptide_id, .keep_all = TRUE) |>
+  dplyr::slice_head(n = length(ppi_81qvsh9_neg)) |>
+  dplyr::pull(ensembl_peptide_id)
+
+# 81Q vs H9: positively associated proteins
+ppi_81qvsh9_pos <- df_ppi_81qvsh9 |>
+  dplyr::filter(in_string, stat >= wald_threshold) |>
+  dplyr::distinct(ensembl_peptide_id) |>
+  dplyr::pull(ensembl_peptide_id)
+
+# 81Q vs H9: negative control for positively associated proteins
+ppi_81qvsh9_pos_ctrl <- df_ppi_81qvsh9 |>
+  dplyr::filter(in_string, is.finite(stat)) |>
+  dplyr::arrange(abs(stat)) |>
+  dplyr::distinct(ensembl_peptide_id, .keep_all = TRUE) |>
+  dplyr::slice_head(n = length(ppi_81qvsh9_pos)) |>
+  dplyr::pull(ensembl_peptide_id)
+
+
+# 81Q vs 45Q: negatively associated proteins
+ppi_81qvs45q_neg <- df_ppi_81qvs45q |>
+  dplyr::filter(in_string, stat <= -wald_threshold) |>
+  dplyr::distinct(ensembl_peptide_id) |>
+  dplyr::pull(ensembl_peptide_id)
+
+# 81Q vs 45Q: negative control for negatively associated proteins
+ppi_81qvs45q_neg_ctrl <- df_ppi_81qvs45q |>
+  dplyr::filter(in_string, is.finite(stat)) |>
+  dplyr::arrange(abs(stat)) |>
+  dplyr::distinct(ensembl_peptide_id, .keep_all = TRUE) |>
+  dplyr::slice_head(n = length(ppi_81qvs45q_neg)) |>
+  dplyr::pull(ensembl_peptide_id)
+
+# 81Q vs 45Q: positively associated proteins
+ppi_81qvs45q_pos <- df_ppi_81qvs45q |>
+  dplyr::filter(in_string, stat >= wald_threshold) |>
+  dplyr::distinct(ensembl_peptide_id) |>
+  dplyr::pull(ensembl_peptide_id)
+
+# 81Q vs 45Q: negative control for positively associated proteins
+ppi_81qvs45q_pos_ctrl <- df_ppi_81qvs45q |>
+  dplyr::filter(in_string, is.finite(stat)) |>
+  dplyr::arrange(abs(stat)) |>
+  dplyr::distinct(ensembl_peptide_id, .keep_all = TRUE) |>
+  dplyr::slice_head(n = length(ppi_81qvs45q_pos)) |>
+  dplyr::pull(ensembl_peptide_id)
+
+
+
+# ------------------------------------------------------------
+# 10. Summarize protein sets
+# ------------------------------------------------------------
+
+df_ppi_summary <- data.frame(
+  Comparison = c(
+    "45Q vs H9",
+    "81Q vs H9",
+    "81Q vs 45Q"
+  ),
+  n_negative = c(
+    length(ppi_45qvsh9_neg),
+    length(ppi_81qvsh9_neg),
+    length(ppi_81qvs45q_neg)
+  ),
+  n_positive = c(
+    length(ppi_45qvsh9_pos),
+    length(ppi_81qvsh9_pos),
+    length(ppi_81qvs45q_pos)
+  )
+) |>
+  dplyr::mutate(
+    n_total = n_negative + n_positive
+  )
+
+df_ppi_summary
+
+# Inspect background protein set size
+length(ppi_background)
+
+# Verify that all selected proteins are included in the background
+stopifnot(
+  all(ppi_45qvsh9_neg %in% ppi_background),
+  all(ppi_45qvsh9_pos %in% ppi_background),
+  all(ppi_81qvsh9_neg %in% ppi_background),
+  all(ppi_81qvsh9_pos %in% ppi_background),
+  all(ppi_81qvs45q_neg %in% ppi_background),
+  all(ppi_81qvs45q_pos %in% ppi_background)
+)
+
+
+# ------------------------------------------------------------
+# 11. Export protein sets for PPI analysis
+# ------------------------------------------------------------
+
+# Define output directory
+ppi_dir <- "output_R_O4sorted/ppi"
+
+dir.create(
+  ppi_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# Store background and comparison-specific protein sets
+ppi_lists <- list(
+  "background" = ppi_background,
+  "45QvsH9_neg" = ppi_45qvsh9_neg,
+  "45QvsH9_neg_ctrl" = ppi_45qvsh9_neg_ctrl,
+  "45QvsH9_pos" = ppi_45qvsh9_pos,
+  "45QvsH9_pos_ctrl" = ppi_45qvsh9_pos_ctrl,
+  "81QvsH9_neg" = ppi_81qvsh9_neg,
+  "81QvsH9_neg_ctrl" = ppi_81qvsh9_neg_ctrl,
+  "81QvsH9_pos" = ppi_81qvsh9_pos,
+  "81QvsH9_pos_ctrl" = ppi_81qvsh9_pos_ctrl,
+  "81Qvs45Q_neg" = ppi_81qvs45q_neg,
+  "81Qvs45Q_neg_ctrl" = ppi_81qvs45q_neg_ctrl,
+  "81Qvs45Q_pos" = ppi_81qvs45q_pos,
+  "81Qvs45Q_pos_ctrl" = ppi_81qvs45q_pos_ctrl
+)
+
+# Export each protein set as a headerless, single-column CSV file
+for (protein_set in names(ppi_lists)) {
+  fwrite(
+    data.frame(Protein = ppi_lists[[protein_set]]),
+    file = file.path(ppi_dir, paste0(protein_set, ".csv")),
+    col.names = FALSE
+  )
+}
+```
+
+```{r ppi_summary_table}
+# Read PPI enrichment results
+df_ppi <- fread("output_R_O4sorted/ppi/ppi_enrichment_summary.csv")
+
+# Select relevant columns
+df_ppi_supp <- df_ppi |>
+  dplyr::select(
+    gene_set,
+    contrast,
+    direction,
+    control,
+    n_proteins,
+    observed,
+    expected,
+    observed_expected,
+    p_analytical,
+    p_analytical_BH,
+    random_mean,
+    random_sd,
+    p_random,
+    degree_mean,
+    degree_sd,
+    p_degree
+  )
+
+# Update column names
+colnames(df_ppi_supp) <- c(
+  "Gene set",
+  "Contrast",
+  "Direction",
+  "Control",
+  "Number of proteins",
+  "Observed interactions",
+  "Expected interactions",
+  "Observed/expected ratio",
+  "Analytical P-value",
+  "Analytical P-value (BH adjusted)",
+  "Random foreground mean",
+  "Random foreground SD",
+  "Random foreground P-value",
+  "Degree-preserving randomization mean",
+  "Degree-preserving randomization SD",
+  "Degree-preserving randomization P-value"
+)
+
+# Add results to existing Excel workbook
+addWorksheet(wb, "TableS11")
+
+writeData(
+  wb,
+  sheet = "TableS11",
+  x = df_ppi_supp,
+  withFilter = TRUE
+)
+
+# Formatting
+setColWidths(wb, "TableS11", cols = seq_len(ncol(df_ppi_supp)),
+             widths = "auto")
+
+freezePane(wb, "TableS11", firstRow = TRUE)
+```
+
+## 4D. Motif enrichment with MatixRider
+
+```{r}
+# ------------------------------------------------------------
+# 1. Retrieve gene information and define promoter regions
+# ------------------------------------------------------------
+
+# Extract Ensembl gene IDs from the ranked gene list
+gene_list <- names(gene_list_45qvsh9)
+
+# Connect to the human Ensembl BioMart database
+mart <- useMart(
+  biomart = "ensembl",
+  dataset = "hsapiens_gene_ensembl"
+)
+
+# Restrict analysis to autosomes and sex chromosomes
+standard_chroms <- c(as.character(1:22), "X", "Y")
+
+# Define gene- and transcript-level attributes
+attributes <- c(
+  "ensembl_gene_id",
+  "ensembl_transcript_id",
+  "chromosome_name",
+  "strand",
+  "transcription_start_site",
+  "transcript_is_canonical",
+  "transcript_tsl"
+)
+
+# Retrieve transcript information for genes on standard chromosomes
+gene_info <- getBM(
+  attributes = attributes,
+  filters = c("ensembl_gene_id", "chromosome_name"),
+  values = list(gene_list, standard_chroms),
+  mart = mart
+)
+
+# Select one transcription start site (TSS) per gene
+# Prioritize canonical transcripts, followed by transcript support level
+gene_info_unique <- gene_info |>
+  dplyr::filter(!is.na(transcription_start_site)) |>
+  dplyr::group_by(ensembl_gene_id) |>
+  dplyr::arrange(
+    desc(transcript_is_canonical),
+    transcript_tsl,
+    ensembl_transcript_id,
+    .by_group = TRUE
+  ) |>
+  dplyr::slice_head(n = 1) |>
+  dplyr::ungroup()
+
+# Create strand-aware genomic ranges for TSS positions
+gr_tss <- GRanges(
+  seqnames = gene_info_unique$chromosome_name,
+  ranges = IRanges(
+    start = gene_info_unique$transcription_start_site,
+    width = 1
+  ),
+  strand = ifelse(gene_info_unique$strand == 1, "+", "-")
+)
+
+# Assign Ensembl gene IDs to genomic ranges
+names(gr_tss) <- gene_info_unique$ensembl_gene_id
+
+# Define 1 kb promoter regions around the TSS
+# Include 500 bp upstream and 500 bp downstream
+upstream_regions <- promoters(
+  gr_tss,
+  upstream = 500,
+  downstream = 500
+)
+
+# Convert chromosome names to UCSC style for compatibility with hg38
+seqlevelsStyle(upstream_regions) <- "UCSC"
+
+# Extract strand-oriented promoter DNA sequences
+sequences <- getSeq(
+  BSgenome.Hsapiens.UCSC.hg38,
+  upstream_regions
+)
+names(sequences) <- names(upstream_regions)
+
+# Inspect the number and length of retrieved promoter sequences
+length(sequences)
+summary(width(sequences))
+
+
+# ------------------------------------------------------------
+# 2. Retrieve JASPAR motifs and calculate promoter affinity
+# ------------------------------------------------------------
+
+# Locate JASPAR 2024 CORE vertebrate non-redundant motif files
+motif_dir <- "JASPAR2024_CORE_vertebrates_non-redundant_pfms_jaspar"
+
+motif_files <- list.files(
+  motif_dir,
+  pattern = "\\.jaspar$",
+  full.names = TRUE
+)
+
+# Verify that motif files are available
+stopifnot(length(motif_files) > 0)
+
+# Read position frequency matrices (PFMs)
+motif_list <- list()
+
+for (file in motif_files) {
+
+  motif <- readJASPARMatrix(file)
+
+  # Extract PFMatrix objects from each motif file
+  if (inherits(motif, "PFMatrixList")) {
+    motif_list <- c(motif_list, as.list(motif))
+  } else if (inherits(motif, "PFMatrix")) {
+    motif_list <- c(motif_list, list(motif))
+  }
+}
+
+# Combine motifs into a PFMatrixList indexed by JASPAR motif ID
+pfm_list <- do.call(TFBSTools::PFMatrixList, motif_list)
+names(pfm_list) <- ID(pfm_list)
+
+# Inspect motif collection
+length(pfm_list)
+pfm_list[["MA0095.4"]]
+
+# Calculate total motif affinity for each promoter sequence
+# Initialize matrix with genes as rows and motifs as columns
+occupancy_matrix <- matrix(
+  NA_real_,
+  nrow = length(sequences),
+  ncol = length(pfm_list),
+  dimnames = list(names(sequences), names(pfm_list))
+)
+
+# Calculate sequence occupancy for all motifs
+for (i in seq_along(sequences)) {
+
+  occupancy_matrix[i, ] <- MatrixRider::getSeqOccupancy(
+    sequences[[i]],
+    pfm_list,
+    0
+  )
+}
+
+# Inspect promoter affinity matrix
+dim(occupancy_matrix)
+occupancy_matrix[1:5, 1:5]
+
+# Verify correspondence between promoter sequences and gene IDs
+stopifnot(
+  identical(
+    rownames(occupancy_matrix),
+    gene_info_unique$ensembl_gene_id
+  ),
+  !anyDuplicated(rownames(occupancy_matrix)),
+  !anyDuplicated(colnames(occupancy_matrix))
+)
+
+
+# ------------------------------------------------------------
+# 3. Construct motif-associated gene sets
+# ------------------------------------------------------------
+
+# Define the number of highest-affinity genes retained per motif
+top_n_small <- 100
+top_n_large <- 500
+
+# Initialize lists for storing motif-associated gene sets
+motif_genes_100 <- list()
+motif_genes_500 <- list()
+
+# Rank genes by decreasing promoter affinity for each motif
+for (motif in colnames(occupancy_matrix)) {
+
+  ranked_genes <- sort(
+    occupancy_matrix[, motif],
+    decreasing = TRUE,
+    na.last = NA
+  )
+
+  # Retain the top 100 and top 500 genes
+  motif_genes_100[[motif]] <- names(head(ranked_genes, top_n_small))
+  motif_genes_500[[motif]] <- names(head(ranked_genes, top_n_large))
+}
+
+# Convert motif-associated gene lists to TERM2GENE mappings
+term2gene_100 <- stack(motif_genes_100) |>
+  dplyr::rename(term = ind, Gene = values) |>
+  dplyr::mutate(term = as.character(term)) |>
+  dplyr::select(term, Gene)
+
+term2gene_500 <- stack(motif_genes_500) |>
+  dplyr::rename(term = ind, Gene = values) |>
+  dplyr::mutate(term = as.character(term)) |>
+  dplyr::select(term, Gene)
+
+# Inspect the motif-associated gene sets
+head(term2gene_100)
+head(term2gene_500)
+
+# Verify gene-set sizes
+summary(lengths(motif_genes_100))
+summary(lengths(motif_genes_500))
+
+
+# ------------------------------------------------------------
+# 4. Perform motif-based gene set enrichment analysis
+# ------------------------------------------------------------
+
+# Perform GSEA using genes ranked by the DESeq2 Wald statistic
+# Assess enrichment of genes with high predicted promoter affinity
+# for each JASPAR motif using two gene-set sizes
+
+motif_p_threshold <- 0.05
+
+
+# ------------------------------------------------------------
+# 4A. 45Q vs H9
+# ------------------------------------------------------------
+
+gsea_45qvsh9_100 <- GSEA(
+  geneList = gene_list_45qvsh9,
+  TERM2GENE = term2gene_100,
+  pvalueCutoff = motif_p_threshold,
+  verbose = FALSE
+)
+
+gsea_45qvsh9_500 <- GSEA(
+  geneList = gene_list_45qvsh9,
+  TERM2GENE = term2gene_500,
+  pvalueCutoff = motif_p_threshold,
+  verbose = FALSE
+)
+
+
+# ------------------------------------------------------------
+# 4B. 81Q vs H9
+# ------------------------------------------------------------
+
+gsea_81qvsh9_100 <- GSEA(
+  geneList = gene_list_81qvsh9,
+  TERM2GENE = term2gene_100,
+  pvalueCutoff = motif_p_threshold,
+  verbose = FALSE
+)
+
+gsea_81qvsh9_500 <- GSEA(
+  geneList = gene_list_81qvsh9,
+  TERM2GENE = term2gene_500,
+  pvalueCutoff = motif_p_threshold,
+  verbose = FALSE
+)
+
+
+# ------------------------------------------------------------
+# 4C. 81Q vs 45Q
+# ------------------------------------------------------------
+
+gsea_81qvs45q_100 <- GSEA(
+  geneList = gene_list_81qvs45q,
+  TERM2GENE = term2gene_100,
+  pvalueCutoff = motif_p_threshold,
+  verbose = FALSE
+)
+
+gsea_81qvs45q_500 <- GSEA(
+  geneList = gene_list_81qvs45q,
+  TERM2GENE = term2gene_500,
+  pvalueCutoff = motif_p_threshold,
+  verbose = FALSE
+)
+
+
+# ------------------------------------------------------------
+# 4D. Save GSEA results
+# ------------------------------------------------------------
+
+saveRDS(
+  gsea_45qvsh9_100,
+  "output_R_O4sorted/gsea_45qvsh9_100.rds"
+)
+
+saveRDS(
+  gsea_45qvsh9_500,
+  "output_R_O4sorted/gsea_45qvsh9_500.rds"
+)
+
+saveRDS(
+  gsea_81qvsh9_100,
+  "output_R_O4sorted/gsea_81qvsh9_100.rds"
+)
+
+saveRDS(
+  gsea_81qvsh9_500,
+  "output_R_O4sorted/gsea_81qvsh9_500.rds"
+)
+
+saveRDS(
+  gsea_81qvs45q_100,
+  "output_R_O4sorted/gsea_81qvs45q_100.rds"
+)
+
+saveRDS(
+  gsea_81qvs45q_500,
+  "output_R_O4sorted/gsea_81qvs45q_500.rds"
+)
+
+
+# ------------------------------------------------------------
+# 5. Identify consistently enriched motifs
+# ------------------------------------------------------------
+
+# Convert GSEA results to data frames
+# Retain the original GSEA objects for downstream visualization
+df_gsea_45qvsh9_100 <- as.data.frame(gsea_45qvsh9_100)
+df_gsea_45qvsh9_500 <- as.data.frame(gsea_45qvsh9_500)
+
+df_gsea_81qvsh9_100 <- as.data.frame(gsea_81qvsh9_100)
+df_gsea_81qvsh9_500 <- as.data.frame(gsea_81qvsh9_500)
+
+df_gsea_81qvs45q_100 <- as.data.frame(gsea_81qvs45q_100)
+df_gsea_81qvs45q_500 <- as.data.frame(gsea_81qvs45q_500)
+
+# Identify motifs significantly enriched using both the
+# top 100 and top 500 highest-affinity genes
+
+# 45Q vs H9
+motifs_overlap_45qvsh9 <- intersect(
+  df_gsea_45qvsh9_100$ID[
+    df_gsea_45qvsh9_100$p.adjust < motif_p_threshold
+  ],
+  df_gsea_45qvsh9_500$ID[
+    df_gsea_45qvsh9_500$p.adjust < motif_p_threshold
+  ]
+)
+
+# 81Q vs H9
+motifs_overlap_81qvsh9 <- intersect(
+  df_gsea_81qvsh9_100$ID[
+    df_gsea_81qvsh9_100$p.adjust < motif_p_threshold
+  ],
+  df_gsea_81qvsh9_500$ID[
+    df_gsea_81qvsh9_500$p.adjust < motif_p_threshold
+  ]
+)
+
+# 81Q vs 45Q
+motifs_overlap_81qvs45q <- intersect(
+  df_gsea_81qvs45q_100$ID[
+    df_gsea_81qvs45q_100$p.adjust < motif_p_threshold
+  ],
+  df_gsea_81qvs45q_500$ID[
+    df_gsea_81qvs45q_500$p.adjust < motif_p_threshold
+  ]
+)
+
+# Inspect number of overlapping motifs per comparison
+c(
+  "45Q vs H9" = length(motifs_overlap_45qvsh9),
+  "81Q vs H9" = length(motifs_overlap_81qvsh9),
+  "81Q vs 45Q" = length(motifs_overlap_81qvs45q)
+)
+
+
+# ------------------------------------------------------------
+# 6. Prepare motif enrichment visualization
+# ------------------------------------------------------------
+
+# Store top-500 GSEA objects by comparison
+gsea_motif_list <- list(
+  "45Q vs H9" = gsea_45qvsh9_500,
+  "81Q vs H9" = gsea_81qvsh9_500,
+  "81Q vs 45Q" = gsea_81qvs45q_500
+)
+
+# Store motifs significantly enriched at both gene-set sizes
+motif_overlap_list <- list(
+  "45Q vs H9" = motifs_overlap_45qvsh9,
+  "81Q vs H9" = motifs_overlap_81qvsh9,
+  "81Q vs 45Q" = motifs_overlap_81qvs45q
+)
+
+# Define comparison-specific figure parameters
+df_figure_settings <- data.frame(
+  Comparison = names(gsea_motif_list),
+  File_name = c("45qvsh9", "81qvsh9", "81qvs45q"),
+  Legend_rows = c(3, 2, 5),
+  Motif_columns = c(3, 2, 3),
+  Relative_width = c(1.8, 1.4, 1.8),
+  Figure_width = c(35, 35, 50),
+  Figure_height = c(30, 30, 40),
+  Logo_width = c(0.45, 0.45, 0.50),
+  Logo_height = c(0.30, 0.30, 0.35)
+)
+
+# Define colors for affinity thresholds
+affinity_colors <- c("lightgreen", "darkgreen")
+
+# Define output directories
+figure_dir <- "output_R_O4sorted/figures"
+logo_dir <- "output_R_O4sorted/tmp_logos"
+
+dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(logo_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Initialize list for storing combined figures
+motif_figure_list <- list()
+
+
+# ------------------------------------------------------------
+# 7. Generate comprehensive motif enrichment figures
+# ------------------------------------------------------------
+
+for (comparison in names(gsea_motif_list)) {
+
+  # Extract GSEA results and overlapping motifs
+  gsea_current <- gsea_motif_list[[comparison]]
+  motifs_overlap <- motif_overlap_list[[comparison]]
+
+  df_gsea_current <- as.data.frame(gsea_current)
+
+  # Retrieve comparison-specific figure settings
+  settings <- df_figure_settings |>
+    dplyr::filter(Comparison == comparison)
+
+  # Skip comparisons without overlapping significant motifs
+  if (length(motifs_overlap) == 0) {
+    message("No overlapping significant motifs: ", comparison)
+    next
+  }
+
+
+  # ----------------------------------------------------------
+  # 7A. Generate GSEA enrichment plots
+  # ----------------------------------------------------------
+
+  # Top panel: running enrichment scores
+  pl_gsea_top <- gseaplot2(
+    gsea_current,
+    geneSetID = motifs_overlap,
+    subplots = 1
+  ) +
+    theme(
+      legend.position = "top",
+      legend.box = "horizontal"
+    ) +
+    guides(
+      color = guide_legend(
+        nrow = settings$Legend_rows,
+        byrow = TRUE
+      )
+    )
+
+  # Middle panel: positions of motif-associated genes
+  pl_gsea_mid <- gseaplot2(
+    gsea_current,
+    geneSetID = motifs_overlap,
+    subplots = 2
+  ) +
+    theme_void() +
+    theme(legend.position = "none")
+
+  # Bottom panel: ranked gene statistics
+  pl_gsea_bot <- gseaplot2(
+    gsea_current,
+    geneSetID = motifs_overlap,
+    subplots = 3
+  ) +
+    labs(
+      x = "Ranked genes",
+      y = paste("Wald statistic", comparison)
+    )
+
+  # Combine the three GSEA panels
+  pl_gsea <- cowplot::plot_grid(
+    pl_gsea_top,
+    pl_gsea_mid,
+    pl_gsea_bot,
+    ncol = 1,
+    align = "v",
+    rel_heights = c(0.7, 0.2, 0.2)
+  )
+
+
+  # ----------------------------------------------------------
+  # 7B. Generate motif affinity distributions
+  # ----------------------------------------------------------
+
+  motif_plot_list <- list()
+
+  for (motif in motifs_overlap) {
+
+    # Extract motif matrix and transcription factor name
+    pfm <- pfm_list[[motif]]
+    icm <- toICM(pfm)
+    tf_name <- pfm@name
+
+    # Extract normalized enrichment score from the top-500 GSEA
+    nes <- df_gsea_current$NES[
+      df_gsea_current$ID == motif
+    ]
+
+    # Extract promoter affinity values
+    df_affinity <- data.frame(
+      Affinity = occupancy_matrix[, motif]
+    )
+
+    # Determine affinity thresholds for the top 100 and 500 genes
+    affinity_cutoffs <- sort(
+      df_affinity$Affinity,
+      decreasing = TRUE,
+      na.last = NA
+    )[c(top_n_small, top_n_large)]
+
+    # Logarithmic visualization requires positive affinity values
+    df_affinity <- df_affinity |>
+      dplyr::filter(is.finite(Affinity), Affinity > 0)
+
+    # Plot distribution of promoter affinity values
+    # Dashed lines indicate the top-100 and top-500 cutoffs
+    p_affinity <- ggplot(
+      df_affinity,
+      aes(x = Affinity)
+    ) +
+      geom_histogram(bins = 100) +
+      geom_vline(
+        xintercept = affinity_cutoffs[1],
+        color = affinity_colors[1],
+        linetype = "dashed"
+      ) +
+      geom_vline(
+        xintercept = affinity_cutoffs[2],
+        color = affinity_colors[2],
+        linetype = "dashed"
+      ) +
+      scale_x_log10() +
+      labs(
+        title = paste0(
+          motif, " — ", tf_name,
+          "\nNES: ", round(nes, 2)
+        ),
+        x = "Total affinity",
+        y = "Count"
+      ) +
+      theme_classic(base_size = 10)
+
+
+    # --------------------------------------------------------
+    # 7C. Generate and embed motif sequence logo
+    # --------------------------------------------------------
+
+    # Define sequence logo file path
+    logo_path <- file.path(
+      logo_dir,
+      paste0(motif, "_logo.png")
+    )
+
+    # Generate logo only if it has not already been created
+    if (!file.exists(logo_path)) {
+
+      png(
+        filename = logo_path,
+        width = 400,
+        height = 200,
+        res = 150,
+        bg = "transparent"
+      )
+
+      seqLogo(
+        icm,
+        xaxis = FALSE,
+        yaxis = FALSE
+      )
+
+      dev.off()
+    }
+
+    # Import sequence logo as a graphical object
+    logo_img <- png::readPNG(logo_path)
+
+    logo_grob <- grid::rasterGrob(
+      logo_img,
+      interpolate = TRUE
+    )
+
+    # Embed sequence logo in the affinity histogram
+    p_motif <- cowplot::ggdraw() +
+      cowplot::draw_plot(p_affinity) +
+      cowplot::draw_grob(
+        logo_grob,
+        x = 0.55,
+        y = 0.7,
+        width = settings$Logo_width,
+        height = settings$Logo_height
+      )
+
+    motif_plot_list[[motif]] <- p_motif
+  }
+
+
+  # ----------------------------------------------------------
+  # 7D. Combine enrichment and affinity plots
+  # ----------------------------------------------------------
+
+  # Arrange individual motif affinity plots
+  motif_grid <- cowplot::plot_grid(
+    plotlist = motif_plot_list,
+    ncol = settings$Motif_columns
+  )
+
+  # Combine GSEA panels with motif affinity distributions
+  combined_full_plot <- cowplot::plot_grid(
+    pl_gsea,
+    motif_grid,
+    ncol = 2,
+    rel_widths = c(1, settings$Relative_width),
+    labels = "auto"
+  )
+
+  # Store combined figure for downstream inspection
+  motif_figure_list[[comparison]] <- combined_full_plot
+
+  # Save comparison-specific figure
+  ggsave(
+    filename = file.path(
+      figure_dir,
+      paste0(
+        "GSEA_", settings$File_name,
+        "_motifs_2024.png"
+      )
+    ),
+    plot = combined_full_plot,
+    units = "cm",
+    width = settings$Figure_width,
+    height = settings$Figure_height,
+    dpi = 300,
+    background = "white"
+  )
+}
+
+
+
+# ------------------------------------------------------------
+# 8. Define selected transcription factor motifs
+# ------------------------------------------------------------
+
+# Assign consistent motif colors across comparisons
+motifs_colors <- c(
+  "MA0772.2" = "#66C2A5", # IRF7
+  "MA0517.2" = "#FC8D62", # STAT1::STAT2
+  "MA0106.3" = "#8DA0CB", # TP53
+  "MA0138.3" = "#E78AC3", # REST
+  "MA0758.1" = "#A6D854", # E2F7
+  "MA0031.2" = "#FFD92F", # FOXD1
+  "MA0825.2" = "#E41A1C", # MNT
+  "MA0868.3" = "#E5C494", # SOX8
+  "MA0763.2" = "#B3B3B3", # ETV3
+  "MA0602.2" = "#984EA3", # Arid5a
+  "MA2327.1" = "#A65628", # PGR
+  "MA1593.2" = "#FFED6F", # ZNF317
+  "MA1651.2" = "#CCEBC5", # ZFP42
+  "MA0914.2" = "#BC80BD", # ISL2
+  "MA0619.2" = "#D9D9D9"  # LIN54
+)
+
+# Define transcription factor names for legend labels
+motifs_names <- c(
+  "MA0772.2" = "IRF7",
+  "MA0517.2" = "STAT1::STAT2",
+  "MA0106.3" = "TP53",
+  "MA0138.3" = "REST",
+  "MA0758.1" = "E2F7",
+  "MA0031.2" = "FOXD1",
+  "MA0825.2" = "MNT",
+  "MA0868.3" = "SOX8",
+  "MA0763.2" = "ETV3",
+  "MA0602.2" = "Arid5a",
+  "MA2327.1" = "PGR",
+  "MA1593.2" = "ZNF317",
+  "MA1651.2" = "ZFP42",
+  "MA0914.2" = "ISL2",
+  "MA0619.2" = "LIN54"
+)
+
+# Define selected motifs for each comparison
+# Retain the same selections as in the original code
+selected_motifs_45qvsh9 <- c(
+  "MA0772.2", # IRF7
+  "MA0517.2", # STAT1::STAT2
+  "MA0106.3", # TP53
+  "MA0138.3", # REST
+  "MA0758.1"  # E2F7
+)
+
+selected_motifs_81qvsh9 <- c(
+  "MA0772.2", # IRF7
+  "MA0517.2", # STAT1::STAT2
+  "MA0138.3"  # REST
+)
+
+selected_motifs_81qvs45q <- c(
+  "MA0758.1", # E2F7
+  "MA0031.2", # FOXD1
+  "MA0825.2", # MNT
+  "MA0868.3", # SOX8
+  "MA0763.2", # ETV3
+  "MA0602.2", # Arid5a
+  "MA2327.1", # PGR
+  "MA1593.2", # ZNF317
+  "MA1651.2", # ZFP42
+  "MA0914.2", # ISL2
+  "MA0619.2"  # LIN54"=
+)
+
+
+# Retain selected motifs available in each GSEA result
+selected_motifs_45qvsh9 <- intersect(
+  selected_motifs_45qvsh9,
+  df_gsea_45qvsh9_500$ID
+)
+
+selected_motifs_81qvsh9 <- intersect(
+  selected_motifs_81qvsh9,
+  df_gsea_81qvsh9_500$ID
+)
+
+selected_motifs_81qvs45q <- intersect(
+  selected_motifs_81qvs45q,
+  df_gsea_81qvs45q_500$ID
+)
+
+
+# ------------------------------------------------------------
+# 9A. Selected motifs: 45Q vs H9
+# ------------------------------------------------------------
+
+p_gsea_45qvsh9_motifs <- gseaplot2(
+  gsea_45qvsh9_500,
+  geneSetID = selected_motifs_45qvsh9,
+  subplots = 1
+) +
+  scale_color_manual(
+    values = motifs_colors,
+    labels = motifs_names
+  ) +
+  scale_x_continuous(name = "Gene rank") +
+  scale_y_continuous(
+    limits = c(-0.4, 0.4),
+    expand = c(0, 0)
+  ) +
+  labs(title = "45Q vs H9") +
+  theme_classic() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank()
+  )
+
+
+# ------------------------------------------------------------
+# 9B. Selected motifs: 81Q vs H9
+# ------------------------------------------------------------
+
+p_gsea_81qvsh9_motifs <- gseaplot2(
+  gsea_81qvsh9_500,
+  geneSetID = selected_motifs_81qvsh9,
+  subplots = 1
+) +
+  scale_color_manual(
+    values = motifs_colors,
+    labels = motifs_names
+  ) +
+  scale_x_continuous(name = "Gene rank") +
+  scale_y_continuous(
+    limits = c(-0.4, 0.4),
+    expand = c(0, 0)
+  ) +
+  labs(title = "81Q vs H9") +
+  theme_classic() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank()
+  )
+
+
+# ------------------------------------------------------------
+# 9C. Selected motifs: 81Q vs 45Q
+# ------------------------------------------------------------
+
+p_gsea_81qvs45q_motifs <- gseaplot2(
+  gsea_81qvs45q_500,
+  geneSetID = selected_motifs_81qvs45q,
+  subplots = 1
+) +
+  scale_color_manual(
+    values = motifs_colors,
+    labels = motifs_names
+  ) +
+  scale_x_continuous(name = "Gene rank") +
+  scale_y_continuous(
+    limits = c(-0.4, 0.4),
+    expand = c(0, 0)
+  ) +
+  labs(title = "81Q vs 45Q") +
+  theme_classic() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank()
+  )
+
+
+# ------------------------------------------------------------
+# 9D. Create shared motif legend
+# ------------------------------------------------------------
+
+# Identify motifs displayed in at least one comparison
+displayed_motifs <- unique(c(
+  selected_motifs_45qvsh9,
+  selected_motifs_81qvsh9,
+  selected_motifs_81qvs45q
+))
+
+# Retain the original order of motifs in the color vector
+displayed_motifs <- names(motifs_colors)[
+  names(motifs_colors) %in% displayed_motifs
+]
+
+# Create a data frame for generating the shared legend
+df_motif_legend <- data.frame(
+  Motif = factor(displayed_motifs, levels = displayed_motifs)
+)
+
+# Generate a separate plot containing all displayed motifs
+p_motif_legend <- ggplot(
+  df_motif_legend,
+  aes(x = 1, y = 1, color = Motif)
+) +
+  geom_point() +
+  scale_color_manual(
+    values = motifs_colors,
+    breaks = displayed_motifs,
+    labels = motifs_names[displayed_motifs]
+  ) +
+  guides(
+    color = guide_legend(
+      nrow = 2,
+      byrow = TRUE,
+      override.aes = list(
+        shape = 15,
+        size = 3
+      )
+    )
+  ) +
+  theme_void() +
+  theme(
+    legend.position = "bottom",
+    legend.title = element_blank()
+  )
+
+# Extract shared legend
+motif_legend <- cowplot::get_legend(p_motif_legend)
+
+
+# ------------------------------------------------------------
+# 9E. Combine selected motif enrichment plots
+# ------------------------------------------------------------
+
+# Arrange comparison-specific enrichment plots side by side
+p_motifs_grid <- cowplot::plot_grid(
+  p_gsea_45qvsh9_motifs,
+  p_gsea_81qvsh9_motifs,
+  p_gsea_81qvs45q_motifs,
+  nrow = 1,
+  align = "hv",
+  axis = "tblr"
+)
+
+# Combine enrichment plots and shared legend
+p_motifs <- cowplot::plot_grid(
+  p_motifs_grid,
+  motif_legend,
+  ncol = 1,
+  rel_heights = c(1, 0.3)
+)
+
+# Display combined figure
+p_motifs
+```
+
+# 5. Manuscript figures
+
+## Figure 4
+
+```{r}
+img_plot <- ggdraw() +
+  draw_image("output_R_O4sorted/figures/O4 sorted bulk version 2.png",
+             scale = 2, clip = "on") +
+  theme(plot.margin = margin(0, 0, 0, 0))
+
+plot_grid(
+  img_plot,
+  p_volc,
+  p_gsea,
+  p_motifs,
+  ncol = 1,
+  labels = "auto",
+  rel_heights = c(0.8, 0.8, 1, 1)
+)
+
+ggsave("output_R_O4sorted/figures/Fig4.png",
+       units = "cm", height = 30, width = 22, dpi = 300,
+       background = "white")
+```
+
+
+## Plotting gene expression of genes of interest
+```{r}
+plotCounts(dds_h9, gene = "ENSG00000001630", intgroup = "genotype")
+```
