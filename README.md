@@ -3,7 +3,7 @@ Code for the analyses of the bulk and single-cell RNA-seq data included in manus
 
 ## File overview
 
-### DESeq2_unsorted_pairwise.Rmd (in progress: final checks)
+### DESeq2_unsorted.Rmd (in progress: final checks)
 R code for the pairwise analysis of the bulk RNAseq data obtained from the unsorted cells.
 Includes code for:
 - Creation of DESeq objects
