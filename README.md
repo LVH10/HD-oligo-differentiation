@@ -38,7 +38,7 @@ Conda environment used for protein-protein interaction analysis (see script in P
 
 The environment can be recreated with:
 
-  conda env create -f environment.yml
+  conda env create -f env_ppi.yml
 
 ### PPI_enrichment_all_contrasts.ipynb (final)
 Jupyter notebook with Python code for the protein-protein interaction analyses.
