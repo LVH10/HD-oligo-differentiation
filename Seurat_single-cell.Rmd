@@ -1455,3 +1455,8 @@ ggsave(
   dpi = 200
 )
 ```
+
+## 6F. Session info
+```{r}
+sessionInfo()
+```

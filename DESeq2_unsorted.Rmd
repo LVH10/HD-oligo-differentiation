@@ -1252,6 +1252,7 @@ p_volc
 # Summarize differentially expressed genes per comparison
 # ------------------------------------------------------------
 
+# significant variable was created based on both p value and logfc
 df_deg_summary <- data.frame(
   comparison = c("45Q vs H9", "81Q vs H9", "81Q vs 45Q"),
 
@@ -2264,7 +2265,7 @@ p_gsea_go_dot <- ggplot(
   scale_y_discrete(
     labels = function(x) stringr::str_trunc(x, width = 60),
     drop = FALSE
-  ) +  
+  ) +
   labs(
     x = NULL,
     y = NULL,
@@ -2294,7 +2295,7 @@ p_gsea_go_dot <- ggplot(
 p_gsea_go_dot
 ```
 
-# 6. Manuscript figures and tables
+# 6. Manuscript output
 
 ## 6A. Save Excel file with Supplementary Tables
 
@@ -2368,4 +2369,10 @@ ggsave(
   width = 22,
   dpi = 300
 )
+```
+
+## 6E. Session info
+
+```{r}
+sessionInfo()
 ```
