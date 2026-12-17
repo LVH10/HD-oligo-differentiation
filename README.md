@@ -1,9 +1,11 @@
 # HD-oligo-differentiation
 Code for the analyses of the bulk and single-cell RNA-seq data included in manuscript: Ferrari Bardile*, Van Horebeek* and colleagues. Precocious differentiation and morphological changes in Huntington disease human PSC-derived oligodendrocytes. Manuscript in preparation.
 
+Bulk RNA-seq and single cell RNA-seq generated or analyzed during this study have been deposited in the GEO (GSE348228 and GSE348229).
+
 ## File overview
 
-### DESeq2_unsorted.Rmd (in progress: final checks)
+### DESeq2_unsorted.Rmd
 R code for the pairwise analysis of the bulk RNAseq data obtained from the unsorted cells.
 Includes code for:
 - Creation of DESeq objects
@@ -13,7 +15,7 @@ Includes code for:
 - GSEA analysis using GO BP gene sets
 - Manuscript figures and tables
 
-### Seurat_single-cell.Rmd (in progress: final checks)
+### Seurat_single-cell.Rmd
 R code for the single-cell RNAseq analysis of unsorted cells.
 Includes code for:
 - Creation of Seurat object and QC
@@ -22,7 +24,7 @@ Includes code for:
 - Marker genes
 - Manuscript figures and tables
 
-### DESeq2_O4sorted_pairwise.Rmd (in progress: final checks)
+### DESeq2_O4sorted_pairwise.Rmd
 R code for the pairwise analysis of the bulk RNAseq data obtained from O4 sorted cells.
 Includes code for:
 - Creation of DESeq objects
@@ -33,7 +35,7 @@ Includes code for:
 - Motif enrichment
 - Manuscript figures and tables
 
-### env_ppi.yml (final)
+### env_ppi.yml
 Conda environment used for protein-protein interaction analysis (see script in PPI_enrichment_all_contrasts.ipynb).
 
 The environment can be recreated with:
